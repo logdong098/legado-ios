@@ -1698,6 +1698,22 @@ struct ReaderView: View {
                             Text(engine.name).tag(String(engine.id))
                         }
                     }
+                    NavigationLink {
+                        MultiVoiceSettingsView(
+                            bookKey: model.book.bookUrl,
+                            bookName: model.book.name,
+                            engine: selectedHTTPEngine
+                        ) {
+                            restartSpeechIfActive()
+                        }
+                    } label: {
+                        HStack {
+                            Text("多人朗读")
+                            Spacer()
+                            Text(MultiVoiceStore().loadSettings().isEnabled ? "已开启" : "关闭")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Picker("系统声音", selection: $systemTTSVoice) {
                         Text("系统默认中文声音").tag("")
                         ForEach(systemTTSVoices, id: \.identifier) { voice in
@@ -2220,8 +2236,18 @@ struct ReaderView: View {
             mediaButtonPerNext: mediaButtonPerNext,
             bookName: model.book.name,
             chapterTitle: model.title,
-            author: model.book.author
+            author: model.book.author,
+            multiVoiceBookKey: model.book.bookUrl
         )
+    }
+
+    /// 多人朗读设置变更后，正在朗读则从当前位置按新配置重来。
+    private func restartSpeechIfActive() {
+        guard speech.isSpeaking || speech.isPaused else { return }
+        speechStartGeneration &+= 1
+        speech.stop()
+        configureSpeech()
+        startConfiguredSpeech()
     }
 
     private static func globalPageAnimation() -> Int {

@@ -119,11 +119,11 @@ public actor HttpTTSService {
         self.cache = cache
     }
 
-    public func audio(engine: HttpTTS, text: String, speechRate: Int) async throws -> HttpTTSAudio {
+    public func audio(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudio {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw HttpTTSServiceError.emptyText }
         let source = engine.bookSourceAdapter
-        let cacheKey = Self.cacheKey(engine: engine, text: text, speechRate: speechRate)
+        let cacheKey = Self.cacheKey(engine: engine, text: text, speechRate: speechRate, voice: voice)
         if let data = await cache.data(for: cacheKey) {
             return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
         }
@@ -131,7 +131,8 @@ public actor HttpTTSService {
             key: text,
             variables: [
                 "speakText": text,
-                "speakSpeed": String(speechRate)
+                "speakSpeed": String(speechRate),
+                "speakVoice": voice
             ],
             source: source
         )
@@ -201,10 +202,10 @@ public actor HttpTTSService {
         throw lastError
     }
 
-    public func audioStream(engine: HttpTTS, text: String, speechRate: Int) async throws -> HttpTTSAudioStream {
+    public func audioStream(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudioStream {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw HttpTTSServiceError.emptyText }
-        let cacheKey = Self.cacheKey(engine: engine, text: text, speechRate: speechRate)
+        let cacheKey = Self.cacheKey(engine: engine, text: text, speechRate: speechRate, voice: voice)
         if let data = await cache.data(for: cacheKey) {
             return Self.bufferedStream(
                 data: data,
@@ -215,13 +216,13 @@ public actor HttpTTSService {
         let requiresBufferedValidation = engine.loginCheckJs?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         guard !requiresBufferedValidation,
               let streamingTransport = transport as? any StreamingHTTPTransport else {
-            let value = try await audio(engine: engine, text: text, speechRate: speechRate)
+            let value = try await audio(engine: engine, text: text, speechRate: speechRate, voice: voice)
             return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
         }
         let source = engine.bookSourceAdapter
         let context = URLTemplateContext(
             key: text,
-            variables: ["speakText": text, "speakSpeed": String(speechRate)],
+            variables: ["speakText": text, "speakSpeed": String(speechRate), "speakVoice": voice],
             source: source
         )
         let prepared = try urlBuilder.prepare(
@@ -230,7 +231,7 @@ public actor HttpTTSService {
             defaultHeaders: try BookSourceHeaderResolver().resolve(source)
         )
         if prepared.bodyJavaScript != nil || prepared.responseType != nil || prepared.proxy != nil || prepared.useWebView {
-            let value = try await audio(engine: engine, text: text, speechRate: speechRate)
+            let value = try await audio(engine: engine, text: text, speechRate: speechRate, voice: voice)
             return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
         }
         let response = try await networkPolicy.executeStream(
@@ -272,8 +273,11 @@ public actor HttpTTSService {
         )
     }
 
-    private static func cacheKey(engine: HttpTTS, text: String, speechRate: Int) -> String {
-        let seed = "\(engine.url)-|-\(speechRate)-|-\(text)"
+    private static func cacheKey(engine: HttpTTS, text: String, speechRate: Int, voice: String) -> String {
+        // 不带音色时保持原来的 key，已有缓存继续可用。
+        let seed = voice.isEmpty
+            ? "\(engine.url)-|-\(speechRate)-|-\(text)"
+            : "\(engine.url)-|-\(speechRate)-|-\(voice)-|-\(text)"
         let digest = Insecure.MD5.hash(data: Data(seed.utf8)).map { String(format: "%02x", $0) }.joined()
         return String(digest.dropFirst(8).prefix(16))
     }

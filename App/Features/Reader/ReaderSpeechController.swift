@@ -120,6 +120,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private var httpTask: Task<Void, Never>?
     private var httpPrefetchTasks: [Task<Void, Never>] = []
     private var httpSegments: [String] = []
+    /// 与 httpSegments 一一对应：每个片段用的音色（空 = 引擎默认）和所属段落下标。
+    private var httpVoices: [String] = []
+    private var httpParagraphIndices: [Int] = []
     private var httpSegmentIndex = 0
     private var httpEngine: HttpTTS?
     private var systemSegments: [String] = []
@@ -131,6 +134,22 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private var streamsHTTPAudio = true
     private var voiceIdentifier = ""
     private var continuesAcrossChapters = false
+    /// 非空时启用多人朗读（还要设置里打开开关），值为本书的角色表 key。
+    private var multiVoiceBookKey: String?
+    private let multiVoiceStore = MultiVoiceStore()
+    /// 多人朗读走连续播放队列：提前合成后面的片段，片段之间不再等网络和播放器启动。
+    private var gaplessQueue: GaplessSpeechQueue?
+    private var clipOutput: AudioEngineClipOutput?
+    private var llmTask: Task<Void, Never>?
+    /// 本次多人朗读的段落、规划前的角色表等，大模型结果回来后据此重新分配音色。
+    private var multiVoiceContext: MultiVoiceContext?
+
+    private struct MultiVoiceContext {
+        var paragraphs: [String]
+        var castBefore: MultiVoiceBookCast
+        var settings: MultiVoiceSettings
+        var bookKey: String
+    }
     private var notificationTokens: [NSObjectProtocol] = []
     nonisolated(unsafe) private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
     private var resumesAfterInterruption = false
@@ -174,6 +193,11 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func stop() {
+        gaplessQueue?.stop()
+        gaplessQueue = nil
+        llmTask?.cancel()
+        llmTask = nil
+        multiVoiceContext = nil
         synthesizer.stopSpeaking(at: .word)
         audioPlayer?.stop()
         audioPlayer = nil
@@ -190,6 +214,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         httpPrefetchTasks.forEach { $0.cancel() }
         httpPrefetchTasks.removeAll()
         httpSegments = []
+        httpVoices = []
+        httpParagraphIndices = []
         httpSegmentIndex = 0
         httpEngine = nil
         systemSegments = []
@@ -213,7 +239,8 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         mediaButtonPerNext: Bool = false,
         bookName: String = "",
         chapterTitle: String = "",
-        author: String = ""
+        author: String = "",
+        multiVoiceBookKey: String? = nil
     ) {
         self.followsSystemRate = followsSystemRate
         self.speechRate = min(max(speechRate, 0), 45)
@@ -226,6 +253,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         self.bookName = bookName
         self.chapterTitle = chapterTitle
         self.author = author
+        self.multiVoiceBookKey = multiVoiceBookKey
     }
 
     func speak(_ text: String, continuesAcrossChapters: Bool = false, segmentIndexOffset: Int = 0) {
@@ -255,18 +283,161 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         activateAudioSession()
         self.continuesAcrossChapters = continuesAcrossChapters
         httpEngine = engine
-        httpSegments = segments(for: text)
+        let plan = httpPlan(for: text, persistsCast: true)
+        httpSegments = plan.map(\.text)
+        httpVoices = plan.map(\.voice)
+        httpParagraphIndices = plan.map(\.paragraphIndex)
         guard !httpSegments.isEmpty else { return }
         httpSegmentIndex = 0
         self.segmentIndexOffset = max(segmentIndexOffset, 0)
         isSpeaking = true
-        playCurrentHTTPSegment()
-        prefetchHTTP(engine: engine, texts: Array(httpSegments.dropFirst()))
+        if multiVoiceContext != nil {
+            startGaplessQueue(engine: engine, from: 0)
+            refineSpeakersWithLLM()
+        } else {
+            playCurrentHTTPSegment()
+            prefetchHTTP(engine: engine, items: Array(plan.dropFirst()))
+        }
     }
 
     func prefetchHTTP(engine: HttpTTS, text: String, limit: Int = 10) {
-        let values = Array(segments(for: text).prefix(max(limit, 0)))
-        prefetchHTTP(engine: engine, texts: values)
+        // 预取下一章：多人朗读时片段更碎，按片段数放宽上限；角色表不落盘，避免重复计数。
+        if let settings = multiVoiceSettings(), settings.llm.isUsable, let bookKey = multiVoiceBookKey {
+            // 开了大模型识别：先识别下一章的说话人（结果进缓存），再按识别后的音色预取音频。
+            let paragraphs = multiVoiceParagraphs(text)
+            let names = multiVoiceStore.loadCast(bookKey: bookKey).roles.keys.sorted()
+            let task = Task { [weak self] in
+                _ = try? await LLMSpeakerAttributor.shared.attribute(
+                    paragraphs: paragraphs, bookKey: bookKey, knownNames: names, config: settings.llm
+                )
+                guard let self, !Task.isCancelled else { return }
+                let plan = self.httpPlan(for: text, persistsCast: false)
+                self.prefetchHTTP(engine: engine, items: Array(plan.prefix(max(limit * 3, 0))))
+            }
+            httpPrefetchTasks.append(task)
+            return
+        }
+        let plan = httpPlan(for: text, persistsCast: false)
+        let count = multiVoiceSettings() == nil ? limit : limit * 3
+        prefetchHTTP(engine: engine, items: Array(plan.prefix(max(count, 0))))
+    }
+
+    private func multiVoiceSettings() -> MultiVoiceSettings? {
+        guard multiVoiceBookKey != nil else { return nil }
+        let settings = multiVoiceStore.loadSettings()
+        return settings.isEnabled ? settings : nil
+    }
+
+    /// 普通朗读：一段一个片段、引擎默认音色；多人朗读：段内再切旁白/对白并分配音色。
+    private func httpPlan(for text: String, persistsCast: Bool) -> [MultiVoicePlanner.Item] {
+        guard let settings = multiVoiceSettings(), let bookKey = multiVoiceBookKey else {
+            return segments(for: text).enumerated().map {
+                .init(text: $0.element, voice: "", paragraphIndex: $0.offset, speaker: nil)
+            }
+        }
+        let paragraphs = multiVoiceParagraphs(text)
+        // 大模型已经识别过的段落直接用缓存结果，其余段落用规则识别。
+        let guesses = settings.llm.isUsable
+            ? LLMSpeakerCache.shared.lookup(paragraphs: paragraphs, bookKey: bookKey, config: settings.llm).guesses
+            : [:]
+        var cast = multiVoiceStore.loadCast(bookKey: bookKey)
+        if persistsCast {
+            multiVoiceContext = .init(paragraphs: paragraphs, castBefore: cast, settings: settings, bookKey: bookKey)
+        }
+        let plan = MultiVoicePlanner.plan(paragraphs: paragraphs, settings: settings, cast: &cast, guesses: guesses)
+        if persistsCast { multiVoiceStore.saveCast(cast, bookKey: bookKey) }
+        // 按页朗读时阅读页不按段落高亮，下标只用于区分片段。
+        return readByPage ? plan.map { var item = $0; item.paragraphIndex = 0; return item } : plan
+    }
+
+    private func multiVoiceParagraphs(_ text: String) -> [String] {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 后台请求大模型识别本章说话人；回来后只改还没合成的片段的音色。
+    private func refineSpeakersWithLLM() {
+        guard let context = multiVoiceContext, context.settings.llm.isUsable else { return }
+        let cached = LLMSpeakerCache.shared.lookup(
+            paragraphs: context.paragraphs, bookKey: context.bookKey, config: context.settings.llm
+        )
+        guard cached.missing > 0 else { return }
+        let names = context.castBefore.roles.keys.sorted()
+        llmTask = Task { [weak self] in
+            guard let guesses = try? await LLMSpeakerAttributor.shared.attribute(
+                paragraphs: context.paragraphs, bookKey: context.bookKey, knownNames: names, config: context.settings.llm
+            ) else { return }
+            self?.applyLLMGuesses(guesses, paragraphs: context.paragraphs)
+        }
+    }
+
+    private func applyLLMGuesses(_ guesses: SpeakerGuesses, paragraphs: [String]) {
+        guard let context = multiVoiceContext, context.paragraphs == paragraphs else { return }
+        var cast = context.castBefore
+        let plan = MultiVoicePlanner.plan(
+            paragraphs: context.paragraphs, settings: context.settings, cast: &cast, guesses: guesses
+        )
+        guard plan.count == httpVoices.count else { return }
+        multiVoiceStore.saveCast(cast, bookKey: context.bookKey)
+        let voices = plan.map(\.voice)
+        guard voices != httpVoices else { return }
+        httpVoices = voices
+        gaplessQueue?.invalidateUnscheduled()
+    }
+
+    private func startGaplessQueue(engine: HttpTTS, from index: Int) {
+        gaplessQueue?.stop()
+        let output = clipOutput ?? AudioEngineClipOutput()
+        clipOutput = output
+        output.onConfigurationChange = { [weak self] in self?.restartGaplessAfterConfigurationChange() }
+        let rate = speechRate + 5
+        let service = httpService
+        let queue = GaplessSpeechQueue(
+            count: httpSegments.count,
+            pauses: GaplessSpeechQueue.pauses(paragraphIndices: httpParagraphIndices),
+            output: output
+        ) { [weak self] index in
+            guard let request = await self?.clipRequest(at: index) else { throw CancellationError() }
+            return try await service.audio(engine: engine, text: request.text, speechRate: rate, voice: request.voice).data
+        }
+        queue.onClipStart = { [weak self] index in self?.gaplessClipStarted(index) }
+        queue.onFinish = { [weak self] in self?.finishNaturally() }
+        queue.onError = { [weak self] error in
+            self?.errorMessage = error.localizedDescription
+            self?.stop()
+        }
+        gaplessQueue = queue
+        gaplessClipStarted(index)
+        isSpeaking = true
+        isPaused = false
+        queue.start(from: index)
+        updateNowPlaying()
+    }
+
+    private func clipRequest(at index: Int) -> (text: String, voice: String)? {
+        guard httpSegments.indices.contains(index) else { return nil }
+        return (httpSegments[index], httpVoices.indices.contains(index) ? httpVoices[index] : "")
+    }
+
+    private func gaplessClipStarted(_ index: Int) {
+        httpSegmentIndex = index
+        let paragraph = httpParagraphIndices.indices.contains(index) ? httpParagraphIndices[index] : index
+        currentSegmentIndex = segmentIndexOffset + paragraph
+    }
+
+    private func restartGapless(at index: Int) {
+        guard let engine = httpEngine, gaplessQueue != nil else { return }
+        activateAudioSession()
+        startGaplessQueue(engine: engine, from: index)
+    }
+
+    /// 插拔耳机等导致音频引擎重建后，从当前片段重新排队，保持原来的暂停状态。
+    private func restartGaplessAfterConfigurationChange() {
+        guard gaplessQueue != nil else { return }
+        let wasPaused = isPaused
+        restartGapless(at: httpSegmentIndex)
+        if wasPaused { pausePlayback() }
     }
 
     func pauseOrResume(text: String, continuesAcrossChapters: Bool = false) {
@@ -280,7 +451,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func pauseOrResumeHTTP(engine: HttpTTS, text: String, continuesAcrossChapters: Bool = false) {
-        if audioPlayer != nil {
+        if audioPlayer != nil || gaplessQueue != nil {
             pauseOrResume(text: text, continuesAcrossChapters: continuesAcrossChapters)
         } else if isSpeaking {
             httpTask?.cancel()
@@ -307,7 +478,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     private func pausePlayback() {
-        if let audioPlayer, audioPlayer.isPlaying {
+        if let gaplessQueue, !gaplessQueue.isPaused {
+            gaplessQueue.pause()
+        } else if let audioPlayer, audioPlayer.isPlaying {
             audioPlayer.pause()
         } else if let streamPlayer {
             streamPlayer.pause()
@@ -326,7 +499,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     private func resumePlayback() {
         activateAudioSession()
-        if let audioPlayer {
+        if let gaplessQueue {
+            gaplessQueue.resume()
+            isSpeaking = true
+        } else if let audioPlayer {
             isSpeaking = audioPlayer.play()
         } else if let streamPlayer {
             streamPlayer.play()
@@ -457,6 +633,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         if usesChapterPreference && mediaButtonPerNext {
             onNextChapter?()
         } else if httpEngine != nil, httpSegmentIndex + 1 < httpSegments.count {
+            if gaplessQueue != nil {
+                restartGapless(at: httpSegmentIndex + 1)
+                return
+            }
             stopCurrentHTTPPlayback()
             httpSegmentIndex += 1
             playCurrentHTTPSegment()
@@ -471,6 +651,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         if usesChapterPreference && mediaButtonPerNext {
             onPreviousChapter?()
         } else if httpEngine != nil, httpSegmentIndex > 0 {
+            if gaplessQueue != nil {
+                restartGapless(at: httpSegmentIndex - 1)
+                return
+            }
             stopCurrentHTTPPlayback()
             httpSegmentIndex -= 1
             playCurrentHTTPSegment()
@@ -523,14 +707,18 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             return
         }
         let text = httpSegments[httpSegmentIndex]
-        currentSegmentIndex = segmentIndexOffset + httpSegmentIndex
+        let voice = httpVoices.indices.contains(httpSegmentIndex) ? httpVoices[httpSegmentIndex] : ""
+        let paragraph = httpParagraphIndices.indices.contains(httpSegmentIndex)
+            ? httpParagraphIndices[httpSegmentIndex]
+            : httpSegmentIndex
+        currentSegmentIndex = segmentIndexOffset + paragraph
         let rate = speechRate + 5
         httpTask?.cancel()
         httpTask = Task { [weak self] in
             guard let self else { return }
             do {
                 if streamsHTTPAudio {
-                    let stream = try await httpService.audioStream(engine: engine, text: text, speechRate: rate)
+                    let stream = try await httpService.audioStream(engine: engine, text: text, speechRate: rate, voice: voice)
                     try Task.checkCancellation()
                     if stream.isIncremental, stream.expectedContentLength ?? 0 > 0 {
                         playIncrementalHTTPStream(stream)
@@ -541,7 +729,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                         try playBufferedHTTPAudio(data)
                     }
                 } else {
-                    let audio = try await httpService.audio(engine: engine, text: text, speechRate: rate)
+                    let audio = try await httpService.audio(engine: engine, text: text, speechRate: rate, voice: voice)
                     try Task.checkCancellation()
                     try playBufferedHTTPAudio(audio.data)
                 }
@@ -592,14 +780,14 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         else { finishNaturally() }
     }
 
-    private func prefetchHTTP(engine: HttpTTS, texts: [String]) {
-        guard !texts.isEmpty else { return }
+    private func prefetchHTTP(engine: HttpTTS, items: [MultiVoicePlanner.Item]) {
+        guard !items.isEmpty else { return }
         let rate = speechRate + 5
         let task = Task { [weak self] in
             guard let self else { return }
-            for text in texts {
+            for item in items {
                 guard !Task.isCancelled else { return }
-                _ = try? await self.httpService.audio(engine: engine, text: text, speechRate: rate)
+                _ = try? await self.httpService.audio(engine: engine, text: item.text, speechRate: rate, voice: item.voice)
             }
         }
         httpPrefetchTasks.append(task)
