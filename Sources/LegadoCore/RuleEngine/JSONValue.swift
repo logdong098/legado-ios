@@ -84,11 +84,13 @@ public extension JSONValue {
         if value is NSNull { return .null }
         if let value = value as? JSONValue { return value }
         if let value = value as? String { return .string(value) }
-        if let value = value as? Bool { return .bool(value) }
+        // Check NSNumber before `as? Bool`: Foundation bridges NSNumber 0/1 to
+        // Bool, which turned JavaScript numbers 1/0 into true/false.
         if let value = value as? NSNumber {
             if CFGetTypeID(value) == CFBooleanGetTypeID() { return .bool(value.boolValue) }
             return .number(value.doubleValue)
         }
+        if let value = value as? Bool { return .bool(value) }
         if let value = value as? [Any] { return .array(value.map(bridge)) }
         if let value = value as? [String: Any] { return .object(value.mapValues(bridge)) }
         if let value = value as? NSDictionary {

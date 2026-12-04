@@ -36,20 +36,36 @@ final class HttpTTSLibraryModel: ObservableObject {
     }
 
     func importData(_ data: Data) async {
-        do {
-            let decoder = JSONDecoder()
-            let imported: [HttpTTS]
-            if let array = try? decoder.decode([HttpTTS].self, from: data) {
-                imported = array
-            } else {
-                imported = [try decoder.decode(HttpTTS.self, from: data)]
-            }
-            var byID = Dictionary(uniqueKeysWithValues: engines.map { ($0.id, $0) })
-            for value in imported { byID[value.id] = value }
-            await persist(Array(byID.values))
-        } catch {
-            errorMessage = error.localizedDescription
+        let decoder = JSONDecoder()
+        let imported: [HttpTTS]
+        if let array = try? decoder.decode([HttpTTS].self, from: data) {
+            imported = array
+        } else if let single = try? decoder.decode(HttpTTS.self, from: data) {
+            imported = [single]
+        } else {
+            errorMessage = "不是有效的在线朗读引擎 JSON"
+            return
         }
+        let valid = imported.filter { !$0.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard !valid.isEmpty else {
+            errorMessage = "JSON 里没有可用的朗读引擎（缺少 url）"
+            return
+        }
+        var byID = Dictionary(uniqueKeysWithValues: engines.map { ($0.id, $0) })
+        for value in valid { byID[value.id] = value }
+        await persist(Array(byID.values))
+        if errorMessage == nil {
+            errorMessage = "已导入 \(valid.count) 个引擎：" + valid.map(\.name).joined(separator: "、")
+        }
+    }
+
+    func importPasteboard() async {
+        guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            errorMessage = "剪贴板里没有文本"
+            return
+        }
+        await importData(Data(text.utf8))
     }
 
     func restoreDefaults() async {
@@ -122,7 +138,10 @@ struct HttpTTSManagementView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button("新建", systemImage: "plus") { editing = HttpTTS() }
                 Menu("更多", systemImage: "ellipsis.circle") {
-                    Button("导入", systemImage: "square.and.arrow.down") { importsFile = true }
+                    Button("从文件导入", systemImage: "square.and.arrow.down") { importsFile = true }
+                    Button("从剪贴板导入", systemImage: "doc.on.clipboard") {
+                        Task { await model.importPasteboard() }
+                    }
                     Button("导出", systemImage: "square.and.arrow.up") {
                         do {
                             exportDocument = .init(data: try model.exportData())
@@ -146,14 +165,10 @@ struct HttpTTSManagementView: View {
                 }
             }
         }
-        .fileImporter(isPresented: $importsFile, allowedContentTypes: [.json, .data]) { result in
-            do {
-                let url = try result.get()
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer { if accessing { url.stopAccessingSecurityScopedResource() } }
-                let data = try Data(contentsOf: url)
-                Task { await model.importData(data) }
-            } catch { model.errorMessage = error.localizedDescription }
+        .readingDataFileImporter(isPresented: $importsFile, contentTypes: [.json, .plainText, .data]) { values in
+            Task { for data in values { await model.importData(data) } }
+        } onError: { error in
+            model.errorMessage = error.localizedDescription
         }
         .fileExporter(
             isPresented: $exportsFile,

@@ -234,6 +234,13 @@ public struct JavaScriptRuleEvaluator: Sendable {
         context.setObject(executionContext.baseURL, forKeyedSubscript: "baseUrl" as NSString)
         context.setObject(executionContext.key ?? "", forKeyedSubscript: "key" as NSString)
         context.setObject(executionContext.page ?? 0, forKeyedSubscript: "page" as NSString)
+        // Android Legado binds these as JS globals for HTTP TTS templates
+        // (e.g. `{{String(speakSpeed * 20 - 400)}}`), not only via java.get.
+        for name in ["speakText", "speakSpeed"] {
+            if let value = executionContext.variables[name] {
+                context.setObject(value, forKeyedSubscript: name as NSString)
+            }
+        }
         installJava(in: context, variables: box, result: result, executionContext: executionContext)
         installCookie(in: context)
         installJavaImporterCompatibility(in: context)

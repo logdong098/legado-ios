@@ -278,6 +278,96 @@ private struct ReadingTXTFilePicker: UIViewControllerRepresentable {
     }
 }
 
+/// SwiftUI `.fileImporter` sometimes never calls back (iCloud files, or when the
+/// same view also hosts `.fileExporter`/`.sheet`). Use a copying UIKit picker,
+/// read the data while the copy is still valid, and deliver it only after the
+/// picker has fully dismissed so follow-up alerts can present.
+private struct ReadingDataFileImporterModifier: ViewModifier {
+    @Binding var isPresented: Bool
+    let contentTypes: [UTType]
+    let onData: ([Data]) -> Void
+    let onError: (Error) -> Void
+    @State private var picked: Result<[Data], Error>?
+    @State private var pickerHasDismissed = false
+
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: $isPresented, onDismiss: {
+            pickerHasDismissed = true
+            deliverWhenReady()
+        }) {
+            ReadingDataFilePicker(contentTypes: contentTypes) { urls in
+                picked = Result { try urls.map { try Data(contentsOf: $0) } }
+                isPresented = false
+                deliverWhenReady()
+            } onCancel: {
+                picked = nil
+                isPresented = false
+            }
+            .ignoresSafeArea()
+            .onAppear {
+                picked = nil
+                pickerHasDismissed = false
+            }
+        }
+    }
+
+    private func deliverWhenReady() {
+        guard pickerHasDismissed, let result = picked else { return }
+        picked = nil
+        switch result {
+        case .success(let values): onData(values)
+        case .failure(let error): onError(error)
+        }
+    }
+}
+
+private struct ReadingDataFilePicker: UIViewControllerRepresentable {
+    let contentTypes: [UTType]
+    let onPick: @MainActor ([URL]) -> Void
+    let onCancel: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: ReadingDataFilePicker
+
+        init(parent: ReadingDataFilePicker) { self.parent = parent }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { parent.onCancel() }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            parent.onPick(urls)
+        }
+    }
+}
+
+extension View {
+    func readingDataFileImporter(
+        isPresented: Binding<Bool>,
+        contentTypes: [UTType],
+        onData: @escaping ([Data]) -> Void,
+        onError: @escaping (Error) -> Void
+    ) -> some View {
+        modifier(ReadingDataFileImporterModifier(
+            isPresented: isPresented,
+            contentTypes: contentTypes,
+            onData: onData,
+            onError: onError
+        ))
+    }
+}
+
 enum ReadingSheetDetent { case medium, large }
 
 extension View {
