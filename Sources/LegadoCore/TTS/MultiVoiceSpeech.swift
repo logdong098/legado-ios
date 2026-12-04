@@ -644,7 +644,17 @@ public struct MultiVoiceSettings: Codable, Hashable, Sendable {
             .init(voice: "faccba1a8ac54016bcfc02761285e67f", name: "温柔女声", gender: .female),
             .init(voice: "5c353fdb312f4888836a9a5680099ef0", name: "明亮女生", gender: .female),
             .init(voice: "520314cafd9f4ee09ecb80094753bc6f", name: "知性女声", gender: .female),
-            .init(voice: "bf2fc28e610b4700870d5eed26e3c1b2", name: "小女孩", gender: .female)
+            .init(voice: "bf2fc28e610b4700870d5eed26e3c1b2", name: "小女孩", gender: .female),
+            .init(voice: "23632847285a487d8e0c6ae5bc593c71", name: "温柔叙事女声", gender: .female),
+            .init(voice: "2d1dd2d6ea8f461bb443df0fdcd05919", name: "舒缓睡前女声", gender: .female),
+            .init(voice: "5a88883c20a84f378db686ac6b0bba79", name: "讲故事女声", gender: .female),
+            .init(voice: "b1d6267a706e4b1297061e8fba01ac6f", name: "沉静女声", gender: .female),
+            .init(voice: "a1417155aa234890aab4a18686d12849", name: "温情女学生", gender: .female),
+            .init(voice: "e752df7d20cd4576af9a207520349a33", name: "甜美女声", gender: .female),
+            .init(voice: "bf6c479f5a384b8d857310030035824b", name: "活力女声", gender: .female),
+            .init(voice: "32ea6ed2f793439da52685ac910534ac", name: "温柔女老师", gender: .female),
+            .init(voice: "188fedbaa43e40508a8fefdaddac66c6", name: "播音女声", gender: .female),
+            .init(voice: "3c1546d3d3084e32bbe6f7ecd7c78102", name: "纪录片女声", gender: .female)
         ]
     )
 

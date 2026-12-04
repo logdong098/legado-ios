@@ -144,8 +144,10 @@ struct MultiVoiceSettingsView: View {
                 }
                 Button("添加音色", systemImage: "plus") { addPreset() }
                     .disabled(newPresetVoice.trimmingCharacters(in: .whitespaces).isEmpty)
-                Button("恢复默认音色库", systemImage: "arrow.counterclockwise") {
-                    settings.presets = MultiVoiceSettings.fishAudioDefault.presets
+                Button("补全默认音色库", systemImage: "arrow.counterclockwise") {
+                    // 保留自己加的音色，只补上默认库里缺的（新版本新增的音色也从这里补进来）。
+                    let existing = Set(settings.presets.map(\.voice))
+                    settings.presets += MultiVoiceSettings.fishAudioDefault.presets.filter { !existing.contains($0.voice) }
                     saveSettings()
                 }
             } header: {
