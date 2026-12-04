@@ -251,7 +251,13 @@ struct MultiVoiceSettingsView: View {
     }
 
     private func llmBinding<Value>(_ keyPath: WritableKeyPath<MultiVoiceLLMConfig, Value>) -> Binding<Value> {
-        settingsBinding((\MultiVoiceSettings.llm).appending(path: keyPath))
+        Binding(
+            get: { settings.llm[keyPath: keyPath] },
+            set: {
+                settings.llm[keyPath: keyPath] = $0
+                saveSettings()
+            }
+        )
     }
 
     private var statusFooter: String {
