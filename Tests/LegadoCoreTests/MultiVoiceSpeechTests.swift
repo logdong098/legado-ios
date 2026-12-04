@@ -182,4 +182,120 @@ struct MultiVoiceSpeechTests {
             #expect(body?.keys.contains("reference_id") == true)
         }
     }
+
+    @Test func keepsNonSpeechQuotesAsNarration() {
+        let pieces = DialogueSpeakerAttributor.split("门上挂着一块牌匾，上面写着“悦来客栈”四个大字。")
+        #expect(pieces == [.init(text: "门上挂着一块牌匾，上面写着“悦来客栈”四个大字。", isDialogue: false)])
+        let term = DialogueSpeakerAttributor.split("他就是江湖人称“剑神”的林风，冷冷地说：“让开。”")
+        #expect(term.map(\.isDialogue) == [false, true])
+        #expect(term.first?.text == "他就是江湖人称“剑神”的林风，冷冷地说：")
+        let embedded = DialogueSpeakerAttributor.split("“天剑宗”是江湖第一大派。")
+        #expect(embedded == [.init(text: "“天剑宗”是江湖第一大派。", isDialogue: false)])
+        // 真正的短对白不受影响。
+        #expect(DialogueSpeakerAttributor.split("“天剑宗？”").map(\.isDialogue) == [true])
+        #expect(DialogueSpeakerAttributor.split("林风点点头。“好。”").map(\.isDialogue) == [false, true])
+        #expect(DialogueSpeakerAttributor.split("苏晴说：“走”").map(\.isDialogue) == [false, true])
+    }
+
+    @Test func pronounPrefersSameGenderCharacterInSentence() {
+        var attributor = DialogueSpeakerAttributor()
+        let segments = attributor.attribute(paragraphs: [
+            "苏晴说：“你来了。”",
+            "林风说：“嗯。”",
+            "苏晴看着林风，她说：“坐吧。”",
+            "林风望着苏晴，他说：“好。”"
+        ]).filter(\.isDialogue)
+        #expect(segments.map(\.speaker) == ["苏晴", "林风", "苏晴", "林风"])
+        #expect(attributor.knownGenders["林风"] == .male)
+        #expect(attributor.knownGenders["苏晴"] == .female)
+    }
+
+    @Test func wrongPronounGuessIsCorrectedByLaterEvidence() {
+        var attributor = DialogueSpeakerAttributor()
+        _ = attributor.attribute(paragraphs: [
+            "阿青说：“走吧。”",
+            "阿青转过身，她说：“快点。”"
+        ])
+        #expect(attributor.knownGenders["阿青"] == .female)
+        _ = attributor.attribute(paragraphs: [
+            "阿青站起来，他说：“我去。”",
+            "阿青摇摇头，他说：“不。”",
+            "阿青笑了，他说：“走。”"
+        ])
+        #expect(attributor.knownGenders["阿青"] == .male)
+    }
+
+    @Test func unresolvedPronounKeepsGenderWithoutFakeRole() {
+        let settings = MultiVoiceSettings(isEnabled: true, narratorVoice: "n", unknownDialogueVoice: "um", presets: [
+            .init(voice: "um", name: "男", gender: .male), .init(voice: "f1", name: "女", gender: .female)
+        ])
+        var cast = MultiVoiceBookCast()
+        let items = MultiVoicePlanner.plan(paragraphs: ["夜深了。", "她说：“谁在外面？”", "他说：“是我。”"], settings: settings, cast: &cast)
+        #expect(cast.roles.isEmpty)
+        let dialogue = items.filter { ["谁在外面？", "是我。"].contains($0.text) }
+        #expect(dialogue.map(\.voice) == ["f1", "um"])
+    }
+
+    @Test func titleSuffixDecidesGender() {
+        #expect(DialogueSpeakerAttributor.guessGender(name: "王姐姐") == .female)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "姑爷") == .male)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "李家女婿") == .male)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "王后") == .female)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "掌柜") == .male)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "老板娘") == .female)
+    }
+
+    @Test func castGenderIsCorrectedAcrossChaptersUnlessUserAssigned() {
+        let settings = MultiVoiceSettings(isEnabled: true, narratorVoice: "n", unknownDialogueVoice: "", presets: [
+            .init(voice: "m1", name: "男", gender: .male), .init(voice: "f1", name: "女", gender: .female)
+        ])
+        var cast = MultiVoiceBookCast(roles: ["阿青": .init(gender: .female, voice: "f1", genderVotes: .init(female: 1))])
+        let chapter = ["阿青站起来，他说：“我去。”", "阿青摇摇头，他说：“不。”", "阿青笑了，他说：“走。”"]
+        var userCast = cast
+        userCast.roles["阿青"]?.isUserAssigned = true
+        let items = MultiVoicePlanner.plan(paragraphs: chapter, settings: settings, cast: &cast)
+        #expect(cast.roles["阿青"]?.gender == .male)
+        #expect(items.last?.voice == "m1")
+        _ = MultiVoicePlanner.plan(paragraphs: chapter, settings: settings, cast: &userCast)
+        #expect(userCast.roles["阿青"]?.voice == "f1")
+    }
+
+    @Test func oldCastWithoutVotesStillDecodes() throws {
+        let old = #"{"roles":{"甲":{"gender":"male","voice":"v","lineCount":3,"isUserAssigned":false}}}"#
+        let cast = try JSONDecoder().decode(MultiVoiceBookCast.self, from: Data(old.utf8))
+        #expect(cast.roles["甲"]?.lineCount == 3)
+        #expect(cast.roles["甲"]?.genderVotes == GenderVotes())
+    }
+
+    @Test func rejectsAdverbsAndBodyPartsAsNames() {
+        let result = speakers([
+            "林风说：“走吧。”",
+            "胖子挠挠头说：“去哪？”",
+            "林风有些诧异的说：“你不知道？”",
+            "胖子一边淡淡的说：“不知道。”",
+            "林风嘴里嘟囔道：“真是的。”",
+            "他热情的招呼道：“进来坐！”",
+            "有些诧异的说：“真的？”",
+            "胖子含糊不清地说：“嗯。”"
+        ])
+        #expect(Array(result.map(\.1).prefix(5)) == ["林风", "胖子", "林风", "胖子", "林风"])
+        #expect(result.last?.1 == "胖子")
+        // 没写名字的句子按上下文猜，只要求不出现「有些诧异的」「他热情的招呼」这类假角色。
+        #expect(result.allSatisfy { $0.1 == nil || ["林风", "胖子"].contains($0.1!) })
+        for junk in ["有些诧异的", "一边淡淡的", "他热情的招呼", "热情的", "口水", "嘴里", "含糊", "憨憨的", "他"] {
+            #expect(!DialogueSpeakerAttributor.isLikelyName(junk), "\(junk)")
+        }
+        #expect(DialogueSpeakerAttributor.isLikelyName("胖子"))
+        #expect(DialogueSpeakerAttributor.isLikelyName("林风"))
+    }
+
+    @Test func plannerPrunesJunkRolesFromOlderVersions() {
+        var cast = MultiVoiceBookCast(roles: [
+            "他": .init(gender: .male, voice: "m"), "有些诧异的": .init(gender: .unknown, voice: "m"),
+            "嘴里": .init(gender: .unknown, voice: "m"), "林风": .init(gender: .male, voice: "m"),
+            "口水": .init(gender: .unknown, voice: "f", isUserAssigned: true)
+        ])
+        _ = MultiVoicePlanner.plan(paragraphs: ["天黑了。"], settings: .init(isEnabled: true), cast: &cast)
+        #expect(Set(cast.roles.keys) == ["林风", "口水"])
+    }
 }

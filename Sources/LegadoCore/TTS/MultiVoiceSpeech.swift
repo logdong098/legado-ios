@@ -36,12 +36,44 @@ public struct VoicedSpeechSegment: Hashable, Sendable {
 /// 所以同一章应该用同一个实例处理。
 public struct DialogueSpeakerAttributor: Sendable {
     public private(set) var knownGenders: [String: SpeechGender]
+    /// 每个角色的性别证据（名字里的称谓、代词指代），票数领先才定性别，说错的能被后面的证据纠正。
+    public private(set) var genderVotes: [String: GenderVotes]
     private var recentSpeakers: [String] = []
     /// 上一段对白的说话人；上一段没有对白或没认出来时为 nil。
     private var previousParagraphSpeaker: String?
 
-    public init(knownGenders: [String: SpeechGender] = [:]) {
+    public init(knownGenders: [String: SpeechGender] = [:], genderVotes: [String: GenderVotes] = [:]) {
         self.knownGenders = knownGenders
+        self.genderVotes = genderVotes
+    }
+
+    /// 记一票性别证据：原来未知就直接采用，已有性别要被反方向领先 2 票才改。
+    mutating func vote(_ name: String, _ gender: SpeechGender, weight: Int = 1) {
+        guard gender != .unknown, !Self.pronouns.contains(name) else { return }
+        var votes = genderVotes[name] ?? .init()
+        votes.add(gender, weight: weight)
+        genderVotes[name] = votes
+        let current = knownGenders[name] ?? .unknown
+        if let leader = votes.leader, current == .unknown || (leader != current && votes.margin >= 2) {
+            knownGenders[name] = leader
+        }
+    }
+
+    /// 证据明显指向另一个性别（领先 2 票以上），代词就不该指向这个人。
+    private func conflicts(_ name: String, with gender: SpeechGender) -> Bool {
+        let votes = genderVotes[name] ?? .init()
+        let against = gender == .female ? votes.male : votes.female
+        let support = gender == .female ? votes.female : votes.male
+        if against - support >= 2 { return true }
+        return votes.isEmpty && knownGenders[name] == gender.opposite
+    }
+
+    /// 第一次见到的角色：先按名字里的称谓猜性别（算 2 票）。
+    private mutating func noteNewName(_ name: String) {
+        guard knownGenders[name] == nil else { return }
+        knownGenders[name] = .unknown
+        let guess = Self.guessGender(name: name)
+        if guess != .unknown, genderVotes[name] == nil { vote(name, guess, weight: 2) }
     }
 
     public mutating func attribute(paragraphs: [String]) -> [VoicedSpeechSegment] {
@@ -82,13 +114,16 @@ public struct DialogueSpeakerAttributor: Sendable {
         var segments: [VoicedSpeechSegment] = []
         for (offset, piece) in pieces.enumerated() {
             if piece.isDialogue {
-                let speaker = speakers[offset] ?? paragraphSpeaker
+                let raw = speakers[offset] ?? paragraphSpeaker
+                // 没指到具体角色的「他/她」：说话人留空，但保留性别，选音色时用得上。
+                let pronounGender: SpeechGender? = raw == "她" ? .female : raw == "他" ? .male : nil
+                let speaker = pronounGender == nil ? raw : nil
                 if let speaker { noteSpeaker(speaker) }
                 lastSpeaker = speaker
                 segments.append(.init(
                     text: piece.text,
                     speaker: speaker,
-                    gender: speaker.flatMap { knownGenders[$0] } ?? .unknown,
+                    gender: pronounGender ?? speaker.flatMap { knownGenders[$0] } ?? .unknown,
                     isDialogue: true,
                     paragraphIndex: index
                 ))
@@ -138,31 +173,42 @@ public struct DialogueSpeakerAttributor: Sendable {
         switch subject {
         case "他", "她":
             let gender: SpeechGender = subject == "她" ? .female : .male
-            // 1) 同句前文里出现的已知角色；2) 同句句首的新名字（「小红看了看天，她说」）。
-            if let name = lastKnownName(in: context), knownGenders[name] != gender.opposite {
-                knownGenders[name] = gender
+            let sentence = Self.clauses(ofLastSentenceIn: context.trimmingCharacters(in: Self.trailingPunctuation))
+                .joined(separator: "，")
+            let subjectName = Self.sentenceSubject(beforeLastClauseOf: context, nameAtStart: nameAtStart(of:))
+            let mentioned = knownNames(in: sentence)
+            // 1) 同句里已知是这个性别的角色（「苏晴看着林风，她说」→ 苏晴）；
+            if let name = mentioned.last(where: { knownGenders[$0] == gender }) {
+                vote(name, gender)
                 return name
             }
-            if let name = Self.sentenceSubject(beforeLastClauseOf: context, nameAtStart: nameAtStart(of:)),
-               knownGenders[name] != gender.opposite {
-                knownGenders[name] = gender
+            // 2) 同句的主语（句首名字）；3) 同句里最后出现的角色。性别明显不符的跳过。
+            for name in [subjectName, mentioned.last].compactMap({ $0 }) where !conflicts(name, with: gender) {
+                noteNewName(name)
+                vote(name, gender)
                 return name
             }
-            // 3) 最近说过话、同性别的角色；4) 性别未知的角色，优先不是上一个说话的人（对话通常轮流）。
+            // 4) 最近说过话、同性别的角色；5) 性别未知的角色，优先不是上一个说话的人（对话通常轮流）。
             if let name = recentSpeakers.last(where: { knownGenders[$0] == gender }) { return name }
-            let unknown = recentSpeakers.filter { knownGenders[$0] == .unknown }
+            let unknown = recentSpeakers.filter { (knownGenders[$0] ?? .unknown) == .unknown }
             if let name = unknown.last(where: { $0 != recentSpeakers.last }) ?? unknown.last {
-                knownGenders[name] = gender
+                vote(name, gender)
                 return name
             }
-            knownGenders[subject] = gender
+            // 指不到具体的人：不建「他/她」角色，只把性别带给这句对白。
             return subject
         case "我":
             if knownGenders[subject] == nil { knownGenders[subject] = .unknown }
             return subject
         default:
-            guard Self.isPlausibleName(subject) else { return nil }
-            if knownGenders[subject] == nil { knownGenders[subject] = Self.guessGender(name: subject) }
+            // 「林风嘴里」这类「已知角色 + 别的词」：取已知角色。
+            if knownGenders[subject] == nil,
+               let known = knownGenders.keys.filter({ $0.count >= 2 && subject.hasPrefix($0) && !Self.pronouns.contains($0) })
+                .max(by: { $0.count < $1.count }) {
+                return known
+            }
+            guard Self.isLikelyName(subject) else { return nil }
+            noteNewName(subject)
             return subject
         }
     }
@@ -174,6 +220,19 @@ public struct DialogueSpeakerAttributor: Sendable {
             return name
         }
         return Self.leadingName(in: trimmed)
+    }
+
+    /// 文本里出现的已知角色，按出现位置排序。
+    private func knownNames(in text: String) -> [String] {
+        var found: [(name: String, position: String.Index)] = []
+        for name in knownGenders.keys where name.count >= 2 && !Self.pronouns.contains(name) {
+            guard let range = text.range(of: name, options: .backwards) else { continue }
+            // 被更长的已知名字包含（「林风」与「林风儿」）时只保留长的。
+            if found.contains(where: { $0.name.count > name.count && $0.name.contains(name) }) { continue }
+            found.removeAll { name.count > $0.name.count && name.contains($0.name) }
+            found.append((name, range.lowerBound))
+        }
+        return found.sorted { $0.position < $1.position }.map(\.name)
     }
 
     private func lastKnownName(in text: String) -> String? {
@@ -224,9 +283,55 @@ public struct DialogueSpeakerAttributor: Sendable {
             }
         }
         // 网文常见：引号到段尾也没闭合，剩余部分按对白处理。
-        flush(isDialogue: closing != nil)
-        return pieces
+        let unclosedTail = closing != nil
+        flush(isDialogue: unclosedTail)
+        return mergingNonSpeechQuotes(pieces, lastIsUnclosed: unclosedTail)
     }
+
+    /// 引号里不是人说的话（牌匾、称号、术语、书名等），并回旁白，用旁白的音色读。
+    static func mergingNonSpeechQuotes(_ pieces: [Piece], lastIsUnclosed: Bool = false) -> [Piece] {
+        var output: [Piece] = []
+        for (offset, piece) in pieces.enumerated() {
+            var piece = piece
+            if piece.isDialogue, !(lastIsUnclosed && offset == pieces.count - 1) {
+                let before = offset > 0 && !pieces[offset - 1].isDialogue ? pieces[offset - 1].text : nil
+                let after = offset + 1 < pieces.count && !pieces[offset + 1].isDialogue ? pieces[offset + 1].text : nil
+                if isNonSpeechQuote(piece.text, before: before, after: after) {
+                    piece = .init(text: "“\(piece.text)”", isDialogue: false)
+                }
+            }
+            if !piece.isDialogue, let last = output.last, !last.isDialogue {
+                output[output.count - 1].text += piece.text
+            } else {
+                output.append(piece)
+            }
+        }
+        return output
+    }
+
+    static func isNonSpeechQuote(_ text: String, before: String?, after: String?) -> Bool {
+        if let before {
+            let lead = before.trimmingCharacters(in: trailingPunctuation)
+            if nonSpeechLeadIns.contains(where: lead.hasSuffix) { return true }
+        }
+        // 嵌在句子中间、本身没有任何标点的短引号：多半是名称或强调的词，不是对白。
+        guard text.count <= 12, !text.unicodeScalars.contains(where: dialoguePunctuation.contains) else { return false }
+        let embeddedBefore = before?.last.map(isWordCharacter) ?? false
+        let embeddedAfter = after?.first.map(isWordCharacter) ?? false
+        return embeddedBefore || embeddedAfter
+    }
+
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.contains($0) }
+    }
+
+    private static let dialoguePunctuation = CharacterSet(charactersIn: "，。！？!?,…；;~～—、.")
+    /// 后面跟的引号内容是写的字、名称、称号，而不是说的话。
+    private static let nonSpeechLeadIns = [
+        "写着", "写道", "印着", "刻着", "题着", "绣着", "标着", "贴着", "挂着", "写的是", "上书",
+        "称为", "称作", "叫做", "叫作", "名为", "名叫", "号称", "人称", "外号", "绰号", "被誉为", "誉为", "唤作", "所谓",
+        "书名", "名字是", "字样"
+    ]
 
     // MARK: 主语抽取
 
@@ -315,7 +420,7 @@ public struct DialogueSpeakerAttributor: Sendable {
         guard chars.count >= 3, !actionStarters.contains(first) else { return nil }
         for index in 1..<min(chars.count, 5) where actionStarters.contains(chars[index]) {
             let name = String(chars[..<index])
-            return isPlausibleName(name) && !groupWords.contains(where: name.contains) ? name : nil
+            return isLikelyName(name) ? name : nil
         }
         return nil
     }
@@ -332,6 +437,19 @@ public struct DialogueSpeakerAttributor: Sendable {
         } else if clause.range(of: #"^(对|向|朝|冲|跟|看着|望着|盯着|瞪着)"#, options: .regularExpression) != nil {
             // 「冲后堂喊道」：整个子句只有对象，主语在前面的子句里。
             return .missingSubject
+        }
+        // 「有些诧异的说」「他热情的招呼道」「林风淡淡地道」：状语（X的/X地）前面才可能是名字。
+        if let marker = clause.range(of: "[的地]", options: .regularExpression) {
+            let prefix = String(clause[..<marker.lowerBound])
+            if let first = prefix.first, pronouns.contains(String(first)) {
+                clause = String(first)
+            } else {
+                // 先去掉认识的状语（「有些」「诧异」），认不出的状语按两个字算。
+                var candidate = stripNonNameSuffixes(prefix)
+                if candidate == prefix { candidate = prefix.count >= 4 ? stripNonNameSuffixes(String(prefix.dropLast(2))) : "" }
+                guard !candidate.isEmpty else { return .missingSubject }
+                clause = candidate
+            }
         }
         let adverb = #"((\p{Han})\2地|不耐烦地|得意地|兴奋地|生气地|委屈地|无奈地|认真地|温柔地|小心翼翼地|慢吞吞地|气呼呼地|笑眯眯地|恶狠狠地|好奇地|疑惑地|惊讶地|开心地|高兴地|愤怒地|平静地|严肃地|不屑地|犹豫地|紧张地|害羞地|激动地)$"#
         var changed = true
@@ -352,11 +470,43 @@ public struct DialogueSpeakerAttributor: Sendable {
         if clause.count > 2, let cut = Array(clause).indices.dropFirst().first(where: { actionStarters.contains(Array(clause)[$0]) }) {
             clause = String(Array(clause)[..<cut])
         }
-        guard clause.count <= 6, !notNames.contains(clause), !groupWords.contains(where: clause.contains) else {
-            return .notSpeech
+        if pronouns.contains(clause) { return .subject(clause) }
+        // 「林风嘴里嘟囔道」→「林风」。
+        let stripped = stripNonNameSuffixes(clause)
+        if !stripped.isEmpty { clause = stripped }
+        guard isLikelyName(clause) else {
+            // 「嘴里嘟囔道」「有些诧异」这类不是名字，交给前面子句的句首名字。
+            return notNames.contains(clause) || nonNameWords.contains(clause) ? .missingSubject : .notSpeech
         }
         return .subject(clause)
     }
+
+    /// 更严格的名字判断：排除状语、身体部位、方位词等常被误认成名字的词。
+    static func isLikelyName(_ value: String) -> Bool {
+        guard isPlausibleName(value), value.count <= 6, !pronouns.contains(value),
+              !nonNameWords.contains(value), !groupWords.contains(where: value.contains) else { return false }
+        if value.contains(where: { "的地着了得".contains($0) }) { return false }
+        if let last = value.last, "里中上内边面".contains(last), value.count <= 3 { return false }
+        if nonNameWords.contains(where: { $0.count >= 2 && value.hasPrefix($0) }) { return false }
+        return true
+    }
+
+    private static func stripNonNameSuffixes(_ value: String) -> String {
+        var value = value
+        while let word = nonNameWords.filter({ value.hasSuffix($0) }).max(by: { $0.count < $1.count }) {
+            value.removeLast(word.count)
+        }
+        return value
+    }
+
+    /// 常被误当成说话人的词。
+    private static let nonNameWords: Set<String> = [
+        "有些", "有点", "一边", "一面", "随口", "顺口", "嘴里", "口里", "心里", "口中", "嘴上", "嘴巴", "嘴角",
+        "含糊", "口水", "眼泪", "声音", "嘿嘿", "哈哈", "呵呵", "嘟囔", "小声", "低声", "憨憨", "喃喃", "自言自语",
+        "不禁", "忍不住", "连连", "笑嘻嘻", "笑呵呵", "傻傻", "支支吾吾", "结结巴巴", "含含糊糊", "迷迷糊糊", "热情",
+        "诧异", "淡淡", "冷冷", "一脸", "满脸", "脸上", "眼中", "随即", "然后", "同时", "一时", "顿时", "片刻",
+        "半晌", "良久", "一句", "一声", "不由", "只是", "仍然", "依旧", "继续", "再次", "最后", "首先", "终于"
+    ]
 
     static func isPlausibleName(_ value: String) -> Bool {
         guard (1...6).contains(value.count), !notNames.contains(value) else { return false }
@@ -366,18 +516,55 @@ public struct DialogueSpeakerAttributor: Sendable {
     private static let femaleMarkers = ["女", "娘", "姐", "妹", "妈", "母", "婆", "嫂", "姑", "妃", "后", "婶", "奶",
                                         "姨", "夫人", "小姐", "公主", "丫", "妮", "婷", "娜", "莉", "媛", "她",
                                         "婉", "柔", "萱", "怡", "琳", "丽", "芳", "燕", "玲", "霞", "蓉", "倩", "薇", "瑶",
-                                        "嫣", "姝", "娇", "晴", "芸", "蕾", "颖", "妍", "师妹", "师姐"]
+                                        "嫣", "姝", "娇", "晴", "芸", "蕾", "颖", "妍", "师妹", "师姐", "姑娘", "少女", "妇",
+                                        "姬", "婢", "仙子", "圣女", "师娘", "掌门夫人"]
     private static let maleMarkers = ["男", "爷", "哥", "弟", "叔", "伯", "爸", "父", "公子", "先生", "少爷", "王",
-                                      "帝", "老头", "大汉", "兄", "郎", "僧", "和尚", "道士", "他"]
+                                      "帝", "老头", "大汉", "兄", "郎", "僧", "和尚", "道士", "他", "婿", "舅", "爹",
+                                      "侄", "汉子", "少年", "小子", "老汉", "掌柜", "店小二", "小二", "书生", "将军",
+                                      "龙", "虎", "刚", "强", "军", "伟", "杰", "峰", "磊", "浩", "鹏", "斌", "勇", "彪",
+                                      "雄", "豪", "霸", "风"]
 
+    /// 按名字里的称谓猜性别；称谓多在名字后面，以最靠后的标记为准（「王姐姐」是女、「姑爷」「女婿」是男），
+    /// 位置相同时取更长的标记。
     static func guessGender(name: String) -> SpeechGender {
-        if femaleMarkers.contains(where: name.contains) { return .female }
-        if maleMarkers.contains(where: name.contains) { return .male }
-        return .unknown
+        var best: (gender: SpeechGender, end: Int, length: Int)?
+        for (markers, gender) in [(femaleMarkers, SpeechGender.female), (maleMarkers, .male)] {
+            for marker in markers {
+                guard let range = name.range(of: marker, options: .backwards) else { continue }
+                let end = name.distance(from: name.startIndex, to: range.upperBound)
+                if best == nil || end > best!.end || (end == best!.end && marker.count > best!.length) {
+                    best = (gender, end, marker.count)
+                }
+            }
+        }
+        return best?.gender ?? .unknown
     }
 }
 
-private extension SpeechGender {
+/// 性别证据票数。
+public struct GenderVotes: Codable, Hashable, Sendable {
+    public var male: Int
+    public var female: Int
+
+    public init(male: Int = 0, female: Int = 0) {
+        self.male = male
+        self.female = female
+    }
+
+    public var isEmpty: Bool { male == 0 && female == 0 }
+    public var margin: Int { abs(male - female) }
+    public var leader: SpeechGender? { male == female ? nil : male > female ? .male : .female }
+
+    mutating func add(_ gender: SpeechGender, weight: Int = 1) {
+        switch gender {
+        case .male: male += weight
+        case .female: female += weight
+        case .unknown: break
+        }
+    }
+}
+
+extension SpeechGender {
     var opposite: SpeechGender {
         switch self {
         case .male: .female
@@ -475,12 +662,26 @@ public struct MultiVoiceBookCast: Codable, Hashable, Sendable {
         public var lineCount: Int
         /// 用户手动选过音色或性别，自动逻辑不再改。
         public var isUserAssigned: Bool
+        /// 跨章节累计的性别证据。
+        public var genderVotes: GenderVotes
 
-        public init(gender: SpeechGender, voice: String, lineCount: Int = 0, isUserAssigned: Bool = false) {
+        public init(gender: SpeechGender, voice: String, lineCount: Int = 0, isUserAssigned: Bool = false, genderVotes: GenderVotes = .init()) {
             self.gender = gender
             self.voice = voice
             self.lineCount = lineCount
             self.isUserAssigned = isUserAssigned
+            self.genderVotes = genderVotes
+        }
+
+        private enum CodingKeys: String, CodingKey { case gender, voice, lineCount, isUserAssigned, genderVotes }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            gender = try container.decodeIfPresent(SpeechGender.self, forKey: .gender) ?? .unknown
+            voice = try container.decodeIfPresent(String.self, forKey: .voice) ?? ""
+            lineCount = try container.decodeIfPresent(Int.self, forKey: .lineCount) ?? 0
+            isUserAssigned = try container.decodeIfPresent(Bool.self, forKey: .isUserAssigned) ?? false
+            genderVotes = try container.decodeIfPresent(GenderVotes.self, forKey: .genderVotes) ?? .init()
         }
     }
 
@@ -491,12 +692,29 @@ public struct MultiVoiceBookCast: Codable, Hashable, Sendable {
     }
 
     public var knownGenders: [String: SpeechGender] { roles.mapValues(\.gender) }
+    public var genderVotes: [String: GenderVotes] { roles.compactMapValues { $0.genderVotes.isEmpty ? nil : $0.genderVotes } }
+
+    /// 识别出的性别和已记的不一样时更新角色（手动改过的不动），并按新性别重新挑音色。
+    public mutating func updateGender(_ name: String, to gender: SpeechGender, votes: GenderVotes?, settings: MultiVoiceSettings) {
+        guard var role = roles[name] else { return }
+        if let votes { role.genderVotes = votes }
+        if !role.isUserAssigned, gender != .unknown, role.gender != gender {
+            role.gender = gender
+            role.voice = pickVoice(gender: gender, settings: settings, excluding: name)
+        }
+        roles[name] = role
+    }
 
     /// 给片段挑音色；新角色从同性别音色池里挑用得最少的一个，并记进角色表。
     public mutating func voice(for segment: VoicedSpeechSegment, settings: MultiVoiceSettings) -> String {
         guard segment.isDialogue else { return settings.narratorVoice }
         guard let speaker = segment.speaker else {
-            return settings.unknownDialogueVoice.isEmpty ? settings.narratorVoice : settings.unknownDialogueVoice
+            let fallback = settings.unknownDialogueVoice.isEmpty ? settings.narratorVoice : settings.unknownDialogueVoice
+            // 认不出是谁、但知道是「她说」「他说」：未识别音色性别不对时，换一个同性别的音色。
+            guard segment.gender != .unknown,
+                  let fallbackGender = settings.presets.first(where: { $0.voice == fallback })?.gender,
+                  fallbackGender == segment.gender.opposite else { return fallback }
+            return pickVoice(gender: segment.gender, settings: settings, excluding: "")
         }
         if var role = roles[speaker] {
             role.lineCount += 1
@@ -599,20 +817,21 @@ public enum MultiVoicePlanner {
         cast: inout MultiVoiceBookCast,
         guesses: SpeakerGuesses = [:]
     ) -> [Item] {
-        var attributor = DialogueSpeakerAttributor(knownGenders: cast.knownGenders)
+        // 清掉旧版本误识别出的角色（「他」「有些诧异的」「嘴里」等）；手动改过的保留。
+        cast.roles = cast.roles.filter { name, role in role.isUserAssigned || DialogueSpeakerAttributor.isLikelyName(name) }
+        var attributor = DialogueSpeakerAttributor(knownGenders: cast.knownGenders, genderVotes: cast.genderVotes)
         var segments = attributor.attribute(paragraphs: paragraphs)
-        applyGuesses(guesses, to: &segments, knownGenders: attributor.knownGenders)
-        // 识别过程中代词可能补全了性别，同步回角色表（用户手动改过的不动）。
-        for (name, gender) in attributor.knownGenders where gender != .unknown {
-            if var role = cast.roles[name], !role.isUserAssigned, role.gender == .unknown {
-                role.gender = gender
-                cast.roles[name] = role
-            }
+        let modelGenders = applyGuesses(guesses, to: &segments, knownGenders: attributor.knownGenders)
+        // 识别过程中性别证据可能补全或纠正了性别，同步回角色表（用户手动改过的不动）；大模型给的性别优先。
+        var genders = attributor.knownGenders
+        genders.merge(modelGenders) { _, model in model }
+        for (name, gender) in genders where cast.roles[name] != nil {
+            cast.updateGender(name, to: gender, votes: attributor.genderVotes[name], settings: settings)
         }
-        return segments.map { segment in
+        let items = segments.map { segment in
             var segment = segment
             if let speaker = segment.speaker, segment.gender == .unknown {
-                segment.gender = attributor.knownGenders[speaker] ?? .unknown
+                segment.gender = genders[speaker] ?? .unknown
             }
             return Item(
                 text: segment.text,
@@ -621,22 +840,39 @@ public enum MultiVoicePlanner {
                 speaker: segment.speaker
             )
         }
+        // 本章新出现的角色也记下性别证据，下一章接着累计。
+        for (name, votes) in attributor.genderVotes where cast.roles[name] != nil {
+            cast.roles[name]?.genderVotes = votes
+        }
+        return items
     }
 
-    /// 大模型给了名字的对白用大模型的结果，没给的保留规则识别结果。
-    static func applyGuesses(_ guesses: SpeakerGuesses, to segments: inout [VoicedSpeechSegment], knownGenders: [String: SpeechGender]) {
-        guard !guesses.isEmpty else { return }
+    /// 大模型给了名字的对白用大模型的结果，没给的保留规则识别结果。返回大模型给出的角色性别。
+    @discardableResult
+    static func applyGuesses(
+        _ guesses: SpeakerGuesses,
+        to segments: inout [VoicedSpeechSegment],
+        knownGenders: [String: SpeechGender]
+    ) -> [String: SpeechGender] {
+        guard !guesses.isEmpty else { return [:] }
+        var modelGenders: [String: SpeechGender] = [:]
         var ordinals: [Int: Int] = [:]
         for index in segments.indices where segments[index].isDialogue {
             let paragraph = segments[index].paragraphIndex
             let ordinal = ordinals[paragraph, default: 0]
             ordinals[paragraph] = ordinal + 1
-            guard let list = guesses[paragraph], list.indices.contains(ordinal),
-                  let guess = list[ordinal], let name = guess.name else { continue }
+            guard let list = guesses[paragraph], list.indices.contains(ordinal), let guess = list[ordinal] else { continue }
+            guard let name = guess.name else {
+                // 大模型也说不清是谁，但给了性别：规则也没认出人时，至少用对性别。
+                if segments[index].speaker == nil, guess.gender != .unknown { segments[index].gender = guess.gender }
+                continue
+            }
             segments[index].speaker = name
+            if guess.gender != .unknown { modelGenders[name] = guess.gender }
             segments[index].gender = guess.gender != .unknown
                 ? guess.gender
                 : knownGenders[name] ?? DialogueSpeakerAttributor.guessGender(name: name)
         }
+        return modelGenders
     }
 }
