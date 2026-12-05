@@ -22,13 +22,23 @@ public struct VoicedSpeechSegment: Hashable, Sendable {
     public var isDialogue: Bool
     /// 片段所属段落在输入数组里的下标，用于阅读页高亮。
     public var paragraphIndex: Int
+    /// 片段在所属段落内的 UTF-16 字符范围，用于边听边看精确翻页。
+    public var utf16RangeInParagraph: NSRange
 
-    public init(text: String, speaker: String?, gender: SpeechGender, isDialogue: Bool, paragraphIndex: Int) {
+    public init(
+        text: String,
+        speaker: String?,
+        gender: SpeechGender,
+        isDialogue: Bool,
+        paragraphIndex: Int,
+        utf16RangeInParagraph: NSRange = NSRange(location: 0, length: 0)
+    ) {
         self.text = text
         self.speaker = speaker
         self.gender = gender
         self.isDialogue = isDialogue
         self.paragraphIndex = paragraphIndex
+        self.utf16RangeInParagraph = utf16RangeInParagraph
     }
 }
 
@@ -68,12 +78,12 @@ public struct DialogueSpeakerAttributor: Sendable {
         return votes.isEmpty && knownGenders[name] == gender.opposite
     }
 
-    /// 第一次见到的角色：先按名字里的称谓猜性别（算 2 票）。
+    /// 第一次见到的角色：先按名字里的称谓或字面特征猜性别（称谓算 2 票，字面特征算 1 票，便于被上下文纠正）。
     private mutating func noteNewName(_ name: String) {
         guard knownGenders[name] == nil else { return }
         knownGenders[name] = .unknown
-        let guess = Self.guessGender(name: name)
-        if guess != .unknown, genderVotes[name] == nil { vote(name, guess, weight: 2) }
+        let guess = Self.guessGenderWithWeight(name: name)
+        if guess.gender != .unknown, genderVotes[name] == nil { vote(name, guess.gender, weight: guess.weight) }
     }
 
     public mutating func attribute(paragraphs: [String]) -> [VoicedSpeechSegment] {
@@ -85,12 +95,27 @@ public struct DialogueSpeakerAttributor: Sendable {
     }
 
     public mutating func attribute(paragraph: String, index: Int) -> [VoicedSpeechSegment] {
-        let pieces = Self.split(paragraph)
+        let rangedPieces = Self.splitWithRanges(paragraph)
+        let pieces = rangedPieces.map(\.piece)
         guard pieces.contains(where: \.isDialogue) else {
+            // 纯旁白段落里也常有「苏沐雪走进院子，她笑了」「那白衣女子名叫林清浅」等性别线索。
+            observeNarration(paragraph)
             previousParagraphSpeaker = nil
-            return pieces.map {
-                .init(text: $0.text, speaker: nil, gender: .unknown, isDialogue: false, paragraphIndex: index)
+            return rangedPieces.map {
+                .init(
+                    text: $0.piece.text,
+                    speaker: nil,
+                    gender: .unknown,
+                    isDialogue: false,
+                    paragraphIndex: index,
+                    utf16RangeInParagraph: $0.utf16Range
+                )
             }
+        }
+
+        // 先扫描本段旁白里的性别线索（代词指代、称谓同位语、外貌/声音描写）。
+        for piece in pieces where !piece.isDialogue {
+            observeNarration(piece.text)
         }
 
         // 第一遍：按「XX说：“…”」「“…”XX说」「XX做了某动作。“…”」逐句找说话人。
@@ -112,23 +137,50 @@ public struct DialogueSpeakerAttributor: Sendable {
         }
         var lastSpeaker: String?
         var segments: [VoicedSpeechSegment] = []
-        for (offset, piece) in pieces.enumerated() {
+        for (offset, entry) in rangedPieces.enumerated() {
+            let piece = entry.piece
             if piece.isDialogue {
+                let before = offset > 0 && !pieces[offset - 1].isDialogue ? pieces[offset - 1].text : nil
+                let after = offset + 1 < pieces.count && !pieces[offset + 1].isDialogue ? pieces[offset + 1].text : nil
                 let raw = speakers[offset] ?? paragraphSpeaker
                 // 没指到具体角色的「他/她」：说话人留空，但保留性别，选音色时用得上。
                 let pronounGender: SpeechGender? = raw == "她" ? .female : raw == "他" ? .male : nil
                 let speaker = pronounGender == nil ? raw : nil
-                if let speaker { noteSpeaker(speaker) }
+                // 对白里的强自称（本宫/奴家/老夫/贫僧…）可补充或纠正说话人性别。
+                let selfRefGender = Self.selfReferenceGender(in: piece.text)
+                if let speaker {
+                    noteSpeaker(speaker)
+                    if selfRefGender != .unknown { vote(speaker, selfRefGender, weight: 2) }
+                    if let before { observeAddresseeVocative(before: before, dialogue: piece.text) }
+                }
                 lastSpeaker = speaker
+                let resolvedGender: SpeechGender
+                if let pronounGender {
+                    resolvedGender = pronounGender
+                } else if let speaker {
+                    resolvedGender = knownGenders[speaker] ?? .unknown
+                } else if selfRefGender != .unknown {
+                    resolvedGender = selfRefGender
+                } else {
+                    resolvedGender = Self.voiceCueGender(before: before, after: after)
+                }
                 segments.append(.init(
                     text: piece.text,
                     speaker: speaker,
-                    gender: pronounGender ?? speaker.flatMap { knownGenders[$0] } ?? .unknown,
+                    gender: resolvedGender,
                     isDialogue: true,
-                    paragraphIndex: index
+                    paragraphIndex: index,
+                    utf16RangeInParagraph: entry.utf16Range
                 ))
             } else {
-                segments.append(.init(text: piece.text, speaker: nil, gender: .unknown, isDialogue: false, paragraphIndex: index))
+                segments.append(.init(
+                    text: piece.text,
+                    speaker: nil,
+                    gender: .unknown,
+                    isDialogue: false,
+                    paragraphIndex: index,
+                    utf16RangeInParagraph: entry.utf16Range
+                ))
             }
         }
         previousParagraphSpeaker = lastSpeaker
@@ -247,6 +299,219 @@ public struct DialogueSpeakerAttributor: Sendable {
         return best?.name
     }
 
+    // MARK: 旁白与对白性别证据挖掘
+
+    /// 从旁白文本里挖掘角色性别：身份同位语、同句代词指代、外貌/声线描写。
+    private mutating func observeNarration(_ narration: String) {
+        let sentences = narration.components(separatedBy: Self.sentenceTerminators)
+        for rawSentence in sentences {
+            let sentence = rawSentence.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard sentence.count >= 3 else { continue }
+            observeIdentityPatterns(in: sentence)
+            observePronounsInNarration(sentence)
+            observeAppearanceCues(in: sentence)
+        }
+    }
+
+    /// 识别「那名白衣女子名叫林清浅」「林清浅是个绝美的女子」「叶辰这小子」等显式性别描写。
+    private mutating func observeIdentityPatterns(in sentence: String) {
+        // 模式 1：前面出现性别身份词 + 「名叫/叫作/叫做/名为/正是/便是/就是/叫」+ 名字
+        let introMarkers = ["名叫", "叫作", "叫做", "名为", "正是", "便是", "就是"]
+        for marker in introMarkers {
+            guard let range = sentence.range(of: marker) else { continue }
+            let prefix = String(sentence[..<range.lowerBound])
+            let suffix = String(sentence[range.upperBound...])
+            let nounGender = Self.explicitPersonNounGender(in: prefix)
+            guard nounGender != .unknown else { continue }
+            let candidate = Self.extractIntroducedName(from: suffix, knownNames: knownGenders.keys)
+            if let candidate, !conflicts(candidate, with: nounGender) {
+                noteNewName(candidate)
+                vote(candidate, nounGender, weight: 2)
+            }
+        }
+        // 模式 2：「<名字>是个/是一个/乃是/乃是一个/这位/这个/那个/这/那...<性别身份词>」
+        let clauses = sentence.components(separatedBy: Self.clauseSeparators).filter { !$0.isEmpty }
+        for clause in clauses {
+            guard let name = nameAtStart(of: clause), !Self.pronouns.contains(name),
+                  let afterName = clause.range(of: name)?.upperBound else { continue }
+            let tail = String(clause[afterName...])
+            let linkers = ["是个", "是一个", "乃是一个", "乃是", "就是个", "本是个", "这位", "这个", "那个", "这名", "那名", "这", "那"]
+            guard linkers.contains(where: { tail.hasPrefix($0) }) else { continue }
+            let nounGender = Self.explicitPersonNounGender(in: tail)
+            if nounGender != .unknown, !conflicts(name, with: nounGender) {
+                noteNewName(name)
+                vote(name, nounGender, weight: 2)
+            }
+        }
+    }
+
+    /// 旁白同句代词指代：「苏沐雪走进房间，她笑了」「林风看着苏沐雪，她点点头」。
+    private mutating func observePronounsInNarration(_ sentence: String) {
+        let clauses = sentence.components(separatedBy: Self.clauseSeparators).filter { !$0.isEmpty }
+        guard clauses.count >= 2 else { return }
+        var mentionedInSentence: [String] = []
+        if let subject = nameAtStart(of: clauses[0]), !Self.pronouns.contains(subject), Self.isLikelyName(subject) {
+            mentionedInSentence.append(subject)
+        }
+        for (idx, clause) in clauses.enumerated() {
+            // 跳过「他/她」后面紧跟说话动词的子句，那部分由 resolve(subject:) 精确处理，避免重复计票。
+            let cleanClause = clause.trimmingCharacters(in: Self.trailingPunctuation)
+            if case .notSpeech = Self.speechClause(cleanClause) {} else { continue }
+            let pronoun: Character? = cleanClause.hasPrefix("她") ? "她" : cleanClause.hasPrefix("他") ? "他" : nil
+            if idx > 0, let pronoun {
+                let gender: SpeechGender = pronoun == "她" ? .female : .male
+                let candidates = mentionedInSentence
+                if candidates.count == 1, let only = candidates.first, !conflicts(only, with: gender) {
+                    noteNewName(only)
+                    vote(only, gender, weight: 1)
+                } else if candidates.count >= 2 {
+                    let nonConflicting = candidates.filter { !conflicts($0, with: gender) }
+                    if nonConflicting.count == 1, let match = nonConflicting.first {
+                        noteNewName(match)
+                        vote(match, gender, weight: 1)
+                    }
+                }
+            }
+            for name in knownNames(in: clause) where !mentionedInSentence.contains(name) {
+                mentionedInSentence.append(name)
+            }
+            if idx > 0, let lead = nameAtStart(of: clause), !Self.pronouns.contains(lead),
+               Self.isLikelyName(lead), !mentionedInSentence.contains(lead) {
+                mentionedInSentence.append(lead)
+            }
+        }
+    }
+
+    /// 旁白里带强性别倾向的外貌/衣着/声线描写（同句仅一个主语时才投票，防止错挂到旁人）。
+    private mutating func observeAppearanceCues(in sentence: String) {
+        let clauses = sentence.components(separatedBy: Self.clauseSeparators).filter { !$0.isEmpty }
+        guard let firstClause = clauses.first,
+              let subject = nameAtStart(of: firstClause),
+              !Self.pronouns.contains(subject),
+              Self.isLikelyName(subject) else { return }
+        let otherKnown = knownNames(in: sentence).filter { $0 != subject }
+        guard otherKnown.isEmpty else { return }
+        let hasFemale = Self.femaleAppearanceCues.contains(where: sentence.contains)
+        let hasMale = Self.maleAppearanceCues.contains(where: sentence.contains)
+        guard hasFemale != hasMale else { return }
+        let gender: SpeechGender = hasFemale ? .female : .male
+        guard !conflicts(subject, with: gender) else { return }
+        noteNewName(subject)
+        vote(subject, gender, weight: 1)
+    }
+
+    /// 对话对象称呼线索：「林风对苏晴说：“师妹，小心！”」→ 给受话人记一票。
+    private mutating func observeAddresseeVocative(before: String, dialogue: String) {
+        let trimmed = before.trimmingCharacters(in: Self.trailingPunctuation)
+        guard let range = trimmed.range(of: #"(对|向|朝|冲|问|看着|望着|盯着)([\p{Han}·]{2,5})"#, options: .regularExpression) else { return }
+        let matched = String(trimmed[range])
+        var target = matched
+        for prefix in ["看着", "望着", "盯着", "对", "向", "朝", "冲", "问"] where target.hasPrefix(prefix) {
+            target.removeFirst(prefix.count)
+            break
+        }
+        // 去掉尾部可能粘连的说话动词。
+        if let verb = Self.speechVerbs.first(where: { target.hasSuffix($0) && target.count > $0.count }) {
+            target.removeLast(verb.count)
+        }
+        if let known = knownGenders.keys.filter({ $0.count >= 2 && target.hasPrefix($0) && !Self.pronouns.contains($0) })
+            .max(by: { $0.count < $1.count }) {
+            target = known
+        }
+        guard Self.isLikelyName(target) else { return }
+        let vocative = Self.leadingVocativeGender(in: dialogue)
+        guard vocative != .unknown, !conflicts(target, with: vocative) else { return }
+        noteNewName(target)
+        vote(target, vocative, weight: 1)
+    }
+
+    private static func extractIntroducedName<S: Sequence>(from suffix: String, knownNames: S) -> String? where S.Element == String {
+        let trimmed = suffix.trimmingCharacters(in: CharacterSet(charactersIn: "「」『』“”\"' \u{3000}"))
+        if let known = knownNames.filter({ $0.count >= 2 && trimmed.hasPrefix($0) && !pronouns.contains($0) })
+            .max(by: { $0.count < $1.count }) {
+            return known
+        }
+        let firstClause = trimmed.components(separatedBy: clauseSeparators).first ?? ""
+        if let leading = leadingName(in: firstClause), isLikelyName(leading) { return leading }
+        if (2...4).contains(firstClause.count), isLikelyName(firstClause) { return firstClause }
+        return nil
+    }
+
+    private static func explicitPersonNounGender(in text: String) -> SpeechGender {
+        let hasFemale = femalePersonNouns.contains(where: text.contains)
+        let hasMale = malePersonNouns.contains(where: text.contains)
+        if hasFemale && !hasMale { return .female }
+        if hasMale && !hasFemale { return .male }
+        return .unknown
+    }
+
+    static func selfReferenceGender(in dialogue: String) -> SpeechGender {
+        let hasFemale = femaleSelfReferences.contains(where: dialogue.contains)
+        let hasMale = maleSelfReferences.contains(where: dialogue.contains)
+        if hasFemale && !hasMale { return .female }
+        if hasMale && !hasFemale { return .male }
+        return .unknown
+    }
+
+    static func voiceCueGender(before: String?, after: String?) -> SpeechGender {
+        for text in [before, after].compactMap({ $0 }) {
+            let hasFemale = femaleVoiceCues.contains(where: text.contains)
+            let hasMale = maleVoiceCues.contains(where: text.contains)
+            if hasFemale && !hasMale { return .female }
+            if hasMale && !hasFemale { return .male }
+        }
+        return .unknown
+    }
+
+    private static func leadingVocativeGender(in dialogue: String) -> SpeechGender {
+        let firstClause = dialogue.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: clauseSeparators).first ?? ""
+        guard firstClause.count <= 6 else { return .unknown }
+        let hasFemale = femaleVocatives.contains(where: { firstClause.hasSuffix($0) || firstClause == $0 })
+        let hasMale = maleVocatives.contains(where: { firstClause.hasSuffix($0) || firstClause == $0 })
+        if hasFemale && !hasMale { return .female }
+        if hasMale && !hasFemale { return .male }
+        return .unknown
+    }
+
+    private static let femalePersonNouns = [
+        "女子", "女孩", "女生", "女人", "姑娘", "少女", "少妇", "妇人", "老妇", "老妪", "老太太",
+        "美女", "美人", "佳人", "丽人", "丫鬟", "丫头", "侍女", "宫女", "仙子", "圣女", "魔女", "妖女",
+        "小姐", "千金", "公主", "郡主", "夫人", "娘娘", "王妃", "贵妃", "皇后", "太后", "师妹", "师姐", "老板娘", "闺女"
+    ]
+    private static let malePersonNouns = [
+        "男子", "男孩", "男生", "男人", "少年", "青年", "小伙", "小伙子", "小子", "大汉", "壮汉", "汉子",
+        "老汉", "老头", "老者", "老翁", "老先生", "书生", "公子", "少爷", "老爷", "大叔", "帅哥", "师兄", "师弟", "和尚", "道士"
+    ]
+    private static let femaleAppearanceCues = [
+        "俏脸", "玉手", "樱唇", "红唇", "秀眉", "美眸", "凤眸", "柳眉", "粉拳", "娇躯", "倩影", "纤手", "纤腰",
+        "酥胸", "裙摆", "长裙", "红裙", "白裙", "青裙", "罗裙", "旗袍", "嫁衣", "发簪", "步摇", "珠钗",
+        "娇声", "娇喝", "娇嗔", "娇笑", "妩媚", "婀娜", "娉婷", "亭亭玉立", "梨花带雨", "楚楚可怜", "掩嘴轻笑", "掩唇轻笑"
+    ]
+    private static let maleAppearanceCues = [
+        "喉结", "胡须", "胡子", "胡茬", "络腮胡", "剑眉", "虎背熊腰", "阳刚", "英俊", "俊朗", "俊逸", "魁梧", "伟岸", "粗犷", "浓眉大眼"
+    ]
+    private static let femaleSelfReferences = [
+        "本宫", "本小姐", "本姑娘", "奴家", "妾身", "小女子", "臣妾", "老娘", "老身", "本公主", "本圣女", "本仙子"
+    ]
+    private static let maleSelfReferences = [
+        "老子", "老夫", "本大爷", "本少爷", "本公子", "本王", "寡人", "小生", "贫僧", "老衲", "贫道", "洒家", "老朽", "本少"
+    ]
+    private static let femaleVoiceCues = [
+        "女子的声音", "女声", "女音", "少女的声音", "姑娘的声音", "女孩的声音", "妇人的声音", "老妇的声音",
+        "娇声", "娇喝", "娇嗔", "娇笑", "银铃般的声音", "清脆的女", "温柔的女", "尖细的女", "女人的声音"
+    ]
+    private static let maleVoiceCues = [
+        "男子的声音", "男声", "男音", "少年的声音", "大汉的声音", "老者的声音", "老头的声音", "男孩的声音",
+        "男人的声音", "粗犷的声音", "低沉的男", "沙哑的男", "浑厚的男", "雄浑的男", "苍老的男"
+    ]
+    private static let femaleVocatives = [
+        "师妹", "师姐", "姑娘", "小姐", "女士", "姐姐", "妹妹", "嫂子", "阿姨", "奶奶", "夫人", "公主", "娘娘", "美人", "丫头", "仙子", "圣女"
+    ]
+    private static let maleVocatives = [
+        "师兄", "师弟", "公子", "少爷", "先生", "大哥", "老弟", "兄弟", "大叔", "大爷", "老爷", "将军", "大师", "道长", "小哥", "兄台"
+    ]
+
     // MARK: 文本切分
 
     struct Piece: Equatable {
@@ -258,52 +523,84 @@ public struct DialogueSpeakerAttributor: Sendable {
 
     /// 按引号把段落切成旁白和对白，去掉引号本身；只有标点的碎片直接丢掉。
     static func split(_ paragraph: String) -> [Piece] {
-        var pieces: [Piece] = []
+        splitWithRanges(paragraph).map(\.piece)
+    }
+
+    /// 切分的同时保留每个片段在原段落里的 UTF-16 字符范围，供阅读页边听边看精确翻页。
+    static func splitWithRanges(_ paragraph: String) -> [(piece: Piece, utf16Range: NSRange)] {
+        var raw: [(piece: Piece, utf16Range: NSRange)] = []
         var buffer = ""
+        var bufferStartUTF16: Int?
+        var utf16Cursor = 0
         var closing: Character?
-        func flush(isDialogue: Bool) {
-            let text = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func flush(isDialogue: Bool, endUTF16: Int) {
+            let full = buffer
+            let start = bufferStartUTF16 ?? endUTF16
             buffer = ""
-            guard text.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return }
-            pieces.append(.init(text: text, isDialogue: isDialogue))
+            bufferStartUTF16 = nil
+            let trimmed = full.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else { return }
+            let leadTrim = full.prefix { $0.isWhitespace || $0.isNewline }.utf16.count
+            let range = NSRange(location: start + leadTrim, length: trimmed.utf16.count)
+            raw.append((.init(text: trimmed, isDialogue: isDialogue), range))
         }
+
         for character in paragraph {
+            let charLen = character.utf16.count
             if let close = closing {
                 if character == close {
-                    flush(isDialogue: true)
+                    flush(isDialogue: true, endUTF16: utf16Cursor)
                     closing = nil
                 } else {
+                    if bufferStartUTF16 == nil { bufferStartUTF16 = utf16Cursor }
                     buffer.append(character)
                 }
             } else if let close = quotePairs[character] {
-                flush(isDialogue: false)
+                flush(isDialogue: false, endUTF16: utf16Cursor)
                 closing = close
             } else {
+                if bufferStartUTF16 == nil { bufferStartUTF16 = utf16Cursor }
                 buffer.append(character)
             }
+            utf16Cursor += charLen
         }
         // 网文常见：引号到段尾也没闭合，剩余部分按对白处理。
         let unclosedTail = closing != nil
-        flush(isDialogue: unclosedTail)
-        return mergingNonSpeechQuotes(pieces, lastIsUnclosed: unclosedTail)
+        flush(isDialogue: unclosedTail, endUTF16: utf16Cursor)
+        return mergingNonSpeechQuotesWithRanges(raw, lastIsUnclosed: unclosedTail)
     }
 
     /// 引号里不是人说的话（牌匾、称号、术语、书名等），并回旁白，用旁白的音色读。
     static func mergingNonSpeechQuotes(_ pieces: [Piece], lastIsUnclosed: Bool = false) -> [Piece] {
-        var output: [Piece] = []
-        for (offset, piece) in pieces.enumerated() {
-            var piece = piece
+        let wrapped = pieces.map { ($0, NSRange(location: 0, length: $0.text.utf16.count)) }
+        return mergingNonSpeechQuotesWithRanges(wrapped, lastIsUnclosed: lastIsUnclosed).map(\.piece)
+    }
+
+    private static func mergingNonSpeechQuotesWithRanges(
+        _ pieces: [(piece: Piece, utf16Range: NSRange)],
+        lastIsUnclosed: Bool = false
+    ) -> [(piece: Piece, utf16Range: NSRange)] {
+        var output: [(piece: Piece, utf16Range: NSRange)] = []
+        for (offset, entry) in pieces.enumerated() {
+            var piece = entry.piece
+            let range = entry.utf16Range
             if piece.isDialogue, !(lastIsUnclosed && offset == pieces.count - 1) {
-                let before = offset > 0 && !pieces[offset - 1].isDialogue ? pieces[offset - 1].text : nil
-                let after = offset + 1 < pieces.count && !pieces[offset + 1].isDialogue ? pieces[offset + 1].text : nil
+                let before = offset > 0 && !pieces[offset - 1].piece.isDialogue ? pieces[offset - 1].piece.text : nil
+                let after = offset + 1 < pieces.count && !pieces[offset + 1].piece.isDialogue ? pieces[offset + 1].piece.text : nil
                 if isNonSpeechQuote(piece.text, before: before, after: after) {
                     piece = .init(text: "“\(piece.text)”", isDialogue: false)
                 }
             }
-            if !piece.isDialogue, let last = output.last, !last.isDialogue {
-                output[output.count - 1].text += piece.text
+            if !piece.isDialogue, let last = output.last, !last.piece.isDialogue {
+                let mergedStart = min(last.utf16Range.location, range.location)
+                let mergedEnd = max(NSMaxRange(last.utf16Range), NSMaxRange(range))
+                output[output.count - 1] = (
+                    .init(text: last.piece.text + piece.text, isDialogue: false),
+                    NSRange(location: mergedStart, length: max(mergedEnd - mergedStart, 0))
+                )
             } else {
-                output.append(piece)
+                output.append((piece, range))
             }
         }
         return output
@@ -413,14 +710,22 @@ public struct DialogueSpeakerAttributor: Sendable {
         return sentence.components(separatedBy: clauseSeparators).filter { !$0.isEmpty }
     }
 
+    private static let multiCharActionStarters = ["冷哼", "冷笑", "冷冷", "微笑", "微微", "顿了顿", "皱眉", "撇嘴", "挑眉", "挑了挑", "眯起", "眯了眯"]
+
     static func leadingName(in rawClause: String) -> String? {
-        let chars = Array(rawClause.trimmingCharacters(in: .whitespaces))
+        let trimmed = rawClause.trimmingCharacters(in: .whitespaces)
+        let chars = Array(trimmed)
         guard let first = chars.first else { return nil }
         if pronouns.contains(String(first)) { return String(first) }
         guard chars.count >= 3, !actionStarters.contains(first) else { return nil }
-        for index in 1..<min(chars.count, 5) where actionStarters.contains(chars[index]) {
-            let name = String(chars[..<index])
-            return isLikelyName(name) ? name : nil
+        for index in 1..<min(chars.count, 5) {
+            let suffix = String(chars[index...])
+            let isAction = actionStarters.contains(chars[index])
+                || (index >= 2 && multiCharActionStarters.contains(where: { suffix.hasPrefix($0) }))
+            if isAction {
+                let name = String(chars[..<index])
+                return isLikelyName(name) ? name : nil
+            }
         }
         return nil
     }
@@ -505,7 +810,10 @@ public struct DialogueSpeakerAttributor: Sendable {
         "含糊", "口水", "眼泪", "声音", "嘿嘿", "哈哈", "呵呵", "嘟囔", "小声", "低声", "憨憨", "喃喃", "自言自语",
         "不禁", "忍不住", "连连", "笑嘻嘻", "笑呵呵", "傻傻", "支支吾吾", "结结巴巴", "含含糊糊", "迷迷糊糊", "热情",
         "诧异", "淡淡", "冷冷", "一脸", "满脸", "脸上", "眼中", "随即", "然后", "同时", "一时", "顿时", "片刻",
-        "半晌", "良久", "一句", "一声", "不由", "只是", "仍然", "依旧", "继续", "再次", "最后", "首先", "终于"
+        "半晌", "良久", "一句", "一声", "不由", "只是", "仍然", "依旧", "继续", "再次", "最后", "首先", "终于",
+        "一个", "一名", "一位", "一道", "一阵", "几个", "几名", "几位", "那个", "这个", "那名", "这名", "那位", "这位",
+        "某人", "某位", "什么", "怎么", "为何", "哪里", "这里", "那里", "外面", "里面", "门外", "门口", "窗外",
+        "身后", "身旁", "耳边", "远处", "暗处", "空中", "半空"
     ]
 
     static func isPlausibleName(_ value: String) -> Bool {
@@ -513,31 +821,75 @@ public struct DialogueSpeakerAttributor: Sendable {
         return value.unicodeScalars.allSatisfy { CharacterSet.letters.contains($0) || $0 == "·" }
     }
 
-    private static let femaleMarkers = ["女", "娘", "姐", "妹", "妈", "母", "婆", "嫂", "姑", "妃", "后", "婶", "奶",
-                                        "姨", "夫人", "小姐", "公主", "丫", "妮", "婷", "娜", "莉", "媛", "她",
-                                        "婉", "柔", "萱", "怡", "琳", "丽", "芳", "燕", "玲", "霞", "蓉", "倩", "薇", "瑶",
-                                        "嫣", "姝", "娇", "晴", "芸", "蕾", "颖", "妍", "师妹", "师姐", "姑娘", "少女", "妇",
-                                        "姬", "婢", "仙子", "圣女", "师娘", "掌门夫人"]
-    private static let maleMarkers = ["男", "爷", "哥", "弟", "叔", "伯", "爸", "父", "公子", "先生", "少爷", "王",
-                                      "帝", "老头", "大汉", "兄", "郎", "僧", "和尚", "道士", "他", "婿", "舅", "爹",
-                                      "侄", "汉子", "少年", "小子", "老汉", "掌柜", "店小二", "小二", "书生", "将军",
-                                      "龙", "虎", "刚", "强", "军", "伟", "杰", "峰", "磊", "浩", "鹏", "斌", "勇", "彪",
-                                      "雄", "豪", "霸", "风"]
+    /// 强性别称谓/身份词（权重 2）；避免把常见姓氏（王、姬、后）误判为称谓。
+    private static let femaleTitleMarkers = [
+        "掌门夫人", "老板娘", "老夫人", "姑奶奶", "老太太", "女主人", "女老板", "女医生", "小丫头", "世子妃",
+        "夫人", "小姐", "公主", "师妹", "师姐", "姑娘", "少女", "女子", "女孩", "女人", "妇人", "老妇", "老妪",
+        "仙子", "圣女", "魔女", "妖女", "师娘", "丫鬟", "丫头", "侍女", "宫女", "皇后", "太后", "王后", "贵妃",
+        "王妃", "侧妃", "娘娘", "表妹", "表姐", "学姐", "学妹", "女帝", "女王", "女神", "女侠", "修女", "尼姑",
+        "媒婆", "婆子", "千金", "郡主", "县主", "姨娘", "奶娘", "乳母", "嬷嬷", "太太", "女士", "阿姨", "奶奶",
+        "婆婆", "嫂子", "姐姐", "妹妹", "妈妈", "母亲", "姑姑", "姨妈", "婶婶", "妻子", "老婆", "媳妇", "新娘",
+        "母后", "皇姐", "皇妹", "闺女", "女", "娘", "姐", "妹", "妈", "母", "婆", "嫂", "姑", "妃", "婶", "奶",
+        "姨", "婢", "妇", "她"
+    ]
+    /// 仅在非首位（后缀）时表示女性称谓的单字，避免误伤姓氏。
+    private static let femaleSuffixOnlyTitles = ["后", "姬"]
+    private static let maleTitleMarkers = [
+        "店小二", "小伙子", "老头子", "老先生", "男主人", "男老板",
+        "公子", "先生", "少爷", "老爷", "大爷", "老头", "老汉", "老者", "老翁", "大汉", "壮汉", "汉子",
+        "男子", "男人", "男孩", "少年", "小子", "小伙", "青年", "大叔", "大伯", "大舅", "叔父", "伯父",
+        "父亲", "爸爸", "爹爹", "爷爷", "外公", "祖父", "叔叔", "伯伯", "舅舅", "姑父", "姨父", "姐夫", "妹夫",
+        "丈夫", "老公", "夫君", "相公", "郎君", "新郎", "女婿", "姑爷", "师兄", "师弟", "师父", "师叔", "师伯",
+        "掌柜", "小二", "伙计", "书生", "秀才", "状元", "将军", "元帅", "统领", "侍卫", "护卫", "镖师", "捕快",
+        "县令", "知府", "太守", "宰相", "丞相", "尚书", "太监", "公公", "皇上", "皇帝", "陛下", "太子", "皇子",
+        "世子", "王爷", "亲王", "郡王", "国君", "君王", "天王", "龙王", "魔王", "妖王", "冥王", "仙王", "神王", "霸王",
+        "道长", "道士", "真人", "天师", "和尚", "高僧", "老僧", "方丈", "住持", "老衲", "兄弟", "兄台",
+        "大哥", "二哥", "三哥", "哥哥", "弟弟", "老弟", "表哥", "表弟", "堂哥", "堂弟", "学长", "学弟",
+        "男神", "帅哥", "老哥", "老兄", "少侠", "大侠", "侠客", "刺客", "剑客", "浪子", "才子", "财主",
+        "土匪", "强盗", "山贼", "船夫", "车夫", "农夫", "樵夫", "渔夫", "屠夫", "铁匠", "木匠", "郎中",
+        "长老", "老祖", "宗主", "门主", "帮主", "城主", "庄主", "族长", "村长",
+        "男", "爷", "哥", "弟", "叔", "伯", "爸", "父", "爹", "舅", "兄", "郎", "僧", "婿", "侄", "翁", "帝", "他"
+    ]
+    /// 仅在非首位（后缀）时表示男性称谓的单字（「秦王」「魔王」是男，但姓「王」的「王雪」不是）。
+    private static let maleSuffixOnlyTitles = ["王"]
+
+    /// 常见人名字面特征（仅在名而非姓里匹配，权重 1，便于被上下文代词覆盖）。
+    private static let femaleGivenNameChars = Set("丫妮婷娜莉媛婉柔萱怡琳丽芳燕玲霞蓉倩薇瑶嫣姝娇晴芸蕾颖妍雪梅兰菊莲荷桃萍茹茜璐珊岚曼淑慧敏静美妙姿娴婧婕媚黛雯霏璇琬璃汐蕊馨彤欣琪莹琴娥娟翠霓裳莺蝶婵嫦菲珍珠凤芝蕙芷")
+    private static let maleGivenNameChars = Set("龙虎刚强军伟杰峰磊浩鹏斌勇彪雄豪霸威猛钢铁柱壮魁毅骏岳坤震霆锋锐铠戈武勋凯栋梁涛炎烈昊尧舜禹钧镇鑫风")
 
     /// 按名字里的称谓猜性别；称谓多在名字后面，以最靠后的标记为准（「王姐姐」是女、「姑爷」「女婿」是男），
-    /// 位置相同时取更长的标记。
+    /// 位置相同时取更长的标记；强称谓优先于字面特征。
     static func guessGender(name: String) -> SpeechGender {
-        var best: (gender: SpeechGender, end: Int, length: Int)?
-        for (markers, gender) in [(femaleMarkers, SpeechGender.female), (maleMarkers, .male)] {
-            for marker in markers {
-                guard let range = name.range(of: marker, options: .backwards) else { continue }
-                let end = name.distance(from: name.startIndex, to: range.upperBound)
-                if best == nil || end > best!.end || (end == best!.end && marker.count > best!.length) {
-                    best = (gender, end, marker.count)
-                }
+        guessGenderWithWeight(name: name).gender
+    }
+
+    static func guessGenderWithWeight(name: String) -> (gender: SpeechGender, weight: Int) {
+        var bestTitle: (gender: SpeechGender, end: Int, length: Int)?
+        func consider(_ marker: String, gender: SpeechGender, requireNonLeading: Bool = false) {
+            guard let range = name.range(of: marker, options: .backwards) else { return }
+            if requireNonLeading && range.lowerBound == name.startIndex { return }
+            let end = name.distance(from: name.startIndex, to: range.upperBound)
+            if bestTitle == nil || end > bestTitle!.end || (end == bestTitle!.end && marker.count > bestTitle!.length) {
+                bestTitle = (gender, end, marker.count)
             }
         }
-        return best?.gender ?? .unknown
+        for marker in femaleTitleMarkers { consider(marker, gender: .female) }
+        for marker in femaleSuffixOnlyTitles { consider(marker, gender: .female, requireNonLeading: true) }
+        for marker in maleTitleMarkers { consider(marker, gender: .male) }
+        for marker in maleSuffixOnlyTitles { consider(marker, gender: .male, requireNonLeading: true) }
+        if let bestTitle { return (bestTitle.gender, 2) }
+
+        // 只检查名字部分（跳过双字及以上名字的首字姓氏），避免姓「王/风/龙/梅/兰」误判。
+        let givenName = name.count >= 2 ? name.dropFirst() : Substring(name)
+        var femaleScore = 0
+        var maleScore = 0
+        for ch in givenName {
+            if femaleGivenNameChars.contains(ch) { femaleScore += 1 }
+            if maleGivenNameChars.contains(ch) { maleScore += 1 }
+        }
+        if femaleScore > maleScore { return (.female, 1) }
+        if maleScore > femaleScore { return (.male, 1) }
+        return (.unknown, 0)
     }
 }
 
@@ -629,18 +981,43 @@ public struct MultiVoiceSettings: Codable, Hashable, Sendable {
         llm = try container.decodeIfPresent(MultiVoiceLLMConfig.self, forKey: .llm) ?? .init()
     }
 
-    /// Fish Audio 公开音色（只选了非名人的通用音色）。
+    /// Fish Audio 公开音色（通用音色 + 热门明星音色，均为已验证可用的中文公开模型）。
     public static let fishAudioDefault = MultiVoiceSettings(
         isEnabled: false,
         narratorVoice: "4d0e64e39e4b4f31a816f133795c0db5",
         unknownDialogueVoice: "b4bdf5dc66004241a21ff2df165bf442",
         presets: [
+            // 通用男声
             .init(voice: "4d0e64e39e4b4f31a816f133795c0db5", name: "温暖旁白（男）", gender: .male),
             .init(voice: "b4bdf5dc66004241a21ff2df165bf442", name: "影视解说（男）", gender: .male),
             .init(voice: "6fc59d2b56cf402eb572934114c8d8aa", name: "沉稳男声", gender: .male),
             .init(voice: "50f22d929e5e4073af54dec153a9c980", name: "清澈少年", gender: .male),
             .init(voice: "ec240b482fc443d09ade0126b5ef7a58", name: "温和大叔", gender: .male),
             .init(voice: "8e3e5877d1be4ed6a5186b0a2774c560", name: "慈祥老人", gender: .male),
+            .init(voice: "59cb5986671546eaa6ca8ae6f29f6d22", name: "央视配音（男）", gender: .male),
+            .init(voice: "dd43b30d04d9446a94ebe41f301229b5", name: "大气浑厚男声", gender: .male),
+            .init(voice: "bbfff76fd7c74f35a04a33366574f2d6", name: "江湖男声", gender: .male),
+            .init(voice: "0ab6ea77e6684c76b57bada57c414698", name: "温润书生", gender: .male),
+            .init(voice: "29a7eea9ed484ef6b175da9bcfb49979", name: "自然男声", gender: .male),
+            .init(voice: "534a64ca71c54ce3b1e78e9b66935eb1", name: "历史故事男声", gender: .male),
+            // 明星/名人男声
+            .init(voice: "c7cbda1c101c4ce8906c046f01eca1a2", name: "董宇辉", gender: .male),
+            .init(voice: "7c66db6e457c4d53b1fe428a8c547953", name: "郭德纲", gender: .male),
+            .init(voice: "1512d05841734931bf905d0520c272b1", name: "周杰伦", gender: .male),
+            .init(voice: "aebaa2305aa2452fbdc8f41eec852a79", name: "雷军", gender: .male),
+            .init(voice: "e4642e5edccd4d9ab61a69e82d4f8a14", name: "蔡徐坤", gender: .male),
+            .init(voice: "1a5dbf4c3ebc482abf9f2f07b4f463f5", name: "周星驰", gender: .male),
+            .init(voice: "cb03a4a3ff6a4784b319cde85a07e31c", name: "刘德华", gender: .male),
+            .init(voice: "3b800339d9bc4d5f8365d976ab96fc0b", name: "沈腾", gender: .male),
+            .init(voice: "9a32f25d901e48e0885dbda99b08593a", name: "撒贝宁", gender: .male),
+            .init(voice: "13aeaa9c6d124fcabd3a675b846a807f", name: "康辉", gender: .male),
+            .init(voice: "e9d3714610614c13830943935fc7ff25", name: "林俊杰", gender: .male),
+            .init(voice: "61b33c9a45324f69a22dbb5f91a526d0", name: "薛之谦", gender: .male),
+            .init(voice: "01a6ada6253943678e61c651f322927c", name: "陈建斌", gender: .male),
+            .init(voice: "595142b6de204352914aeec27f64f230", name: "何炅", gender: .male),
+            .init(voice: "f14ee3f62ab0434491f16d1b01cfa3ba", name: "易烊千玺", gender: .male),
+            .init(voice: "9cb5d5a013294553b3ed6631806dffa7", name: "王一博", gender: .male),
+            // 通用女声
             .init(voice: "faccba1a8ac54016bcfc02761285e67f", name: "温柔女声", gender: .female),
             .init(voice: "5c353fdb312f4888836a9a5680099ef0", name: "明亮女生", gender: .female),
             .init(voice: "520314cafd9f4ee09ecb80094753bc6f", name: "知性女声", gender: .female),
@@ -654,7 +1031,24 @@ public struct MultiVoiceSettings: Codable, Hashable, Sendable {
             .init(voice: "bf6c479f5a384b8d857310030035824b", name: "活力女声", gender: .female),
             .init(voice: "32ea6ed2f793439da52685ac910534ac", name: "温柔女老师", gender: .female),
             .init(voice: "188fedbaa43e40508a8fefdaddac66c6", name: "播音女声", gender: .female),
-            .init(voice: "3c1546d3d3084e32bbe6f7ecd7c78102", name: "纪录片女声", gender: .female)
+            .init(voice: "3c1546d3d3084e32bbe6f7ecd7c78102", name: "纪录片女声", gender: .female),
+            .init(voice: "7f92f8afb8ec43bf81429cc1c9199cb1", name: "御姐学姐", gender: .female),
+            .init(voice: "fbe02f8306fc4d3d915e9871722a39d5", name: "柔美故事女声", gender: .female),
+            .init(voice: "5b50d7ae59f24c0cb447599df8ae34ab", name: "乖巧甜妹", gender: .female),
+            .init(voice: "3f43595927244394858adeefd39293d1", name: "知性干练女声", gender: .female),
+            // 明星/名人女声
+            .init(voice: "3b55b3d84d2f453a98d8ca9bb24182d6", name: "邓紫棋", gender: .female),
+            .init(voice: "9cb8c56838094a7ab0fcd2ec355316b9", name: "刘亦菲", gender: .female),
+            .init(voice: "fc46c64b5e274c97b7d207724f2020cf", name: "杨幂", gender: .female),
+            .init(voice: "3f8d37b5f1fb4110a84ef5d7bcd64334", name: "鞠婧祎", gender: .female),
+            .init(voice: "08f18a5692544543a6ca5fdd1eaa328c", name: "宋雨琦", gender: .female),
+            .init(voice: "a77af925ec904f468fe386e64deb8942", name: "董卿", gender: .female),
+            .init(voice: "6ead71db4f704533891c8fd849e2aec6", name: "林志玲", gender: .female),
+            .init(voice: "e6882dded6cb4a96b36453914dc231db", name: "田曦薇", gender: .female),
+            .init(voice: "5f5e1503d3204423ade6b64338ff571a", name: "迪丽热巴", gender: .female),
+            .init(voice: "05bfdcb597b541248494b1d03cc8851c", name: "白鹿", gender: .female),
+            .init(voice: "0867a34327b34be2b7b92be6dd8099ba", name: "赵丽颖", gender: .female),
+            .init(voice: "aa1a03c5b26440f79af948374c6c1fa3", name: "虞书欣", gender: .female)
         ]
     )
 
@@ -720,10 +1114,10 @@ public struct MultiVoiceBookCast: Codable, Hashable, Sendable {
         guard segment.isDialogue else { return settings.narratorVoice }
         guard let speaker = segment.speaker else {
             let fallback = settings.unknownDialogueVoice.isEmpty ? settings.narratorVoice : settings.unknownDialogueVoice
-            // 认不出是谁、但知道是「她说」「他说」：未识别音色性别不对时，换一个同性别的音色。
-            guard segment.gender != .unknown,
-                  let fallbackGender = settings.presets.first(where: { $0.voice == fallback })?.gender,
-                  fallbackGender == segment.gender.opposite else { return fallback }
+            // 认不出是谁、但知道性别（「她说」「一个女子的声音」）：未识别音色性别不匹配时，优先挑同性别音色。
+            guard segment.gender != .unknown else { return fallback }
+            let fallbackGender = settings.presets.first(where: { $0.voice == fallback })?.gender
+            guard fallbackGender != segment.gender else { return fallback }
             return pickVoice(gender: segment.gender, settings: settings, excluding: "")
         }
         if var role = roles[speaker] {
@@ -812,12 +1206,20 @@ public enum MultiVoicePlanner {
         public var voice: String
         public var paragraphIndex: Int
         public var speaker: String?
+        public var utf16RangeInParagraph: NSRange
 
-        public init(text: String, voice: String, paragraphIndex: Int, speaker: String?) {
+        public init(
+            text: String,
+            voice: String,
+            paragraphIndex: Int,
+            speaker: String?,
+            utf16RangeInParagraph: NSRange = NSRange(location: 0, length: 0)
+        ) {
             self.text = text
             self.voice = voice
             self.paragraphIndex = paragraphIndex
             self.speaker = speaker
+            self.utf16RangeInParagraph = utf16RangeInParagraph
         }
     }
 
@@ -840,14 +1242,15 @@ public enum MultiVoicePlanner {
         }
         let items = segments.map { segment in
             var segment = segment
-            if let speaker = segment.speaker, segment.gender == .unknown {
-                segment.gender = genders[speaker] ?? .unknown
+            if let speaker = segment.speaker, let resolved = genders[speaker], resolved != .unknown {
+                segment.gender = resolved
             }
             return Item(
                 text: segment.text,
                 voice: cast.voice(for: segment, settings: settings),
                 paragraphIndex: segment.paragraphIndex,
-                speaker: segment.speaker
+                speaker: segment.speaker,
+                utf16RangeInParagraph: segment.utf16RangeInParagraph
             )
         }
         // 本章新出现的角色也记下性别证据，下一章接着累计。
@@ -884,5 +1287,78 @@ public enum MultiVoicePlanner {
                 : knownGenders[name] ?? DialogueSpeakerAttributor.guessGender(name: name)
         }
         return modelGenders
+    }
+}
+
+// MARK: - 边听边看：朗读进度估算与翻页定位
+
+/// 根据中文朗读文本与播放进度（0...1），按字和标点停顿权重估算当前读到的 UTF-16 偏移。
+public enum SpeechProgressEstimator {
+    private static let majorPauses = Set("。！？!?；;…")
+    private static let minorPauses = Set("，、,:：—～~")
+    private static let silentChars = Set("“”「」『』\"'（）()《》<>[]【】 \t\r\n　")
+
+    /// 返回给定播放比例 `fraction`（0...1）在 `text` 中对应的 UTF-16 字符偏移。
+    public static func utf16Offset(in text: String, fraction: Double) -> Int {
+        let totalUTF16 = text.utf16.count
+        guard totalUTF16 > 0 else { return 0 }
+        let clamped = min(max(fraction, 0), 1)
+        if clamped <= 0 { return 0 }
+        if clamped >= 1 { return max(totalUTF16 - 1, 0) }
+
+        var weights: [(utf16Start: Int, weight: Double)] = []
+        weights.reserveCapacity(text.count)
+        var cursor = 0
+        var totalWeight = 0.0
+        for ch in text {
+            let weight: Double
+            if silentChars.contains(ch) {
+                weight = 0
+            } else if majorPauses.contains(ch) {
+                weight = 2.5
+            } else if minorPauses.contains(ch) {
+                weight = 1.5
+            } else {
+                weight = 1.0
+            }
+            weights.append((cursor, weight))
+            totalWeight += weight
+            cursor += ch.utf16.count
+        }
+        guard totalWeight > 0 else {
+            return min(Int(Double(totalUTF16) * clamped), max(totalUTF16 - 1, 0))
+        }
+        let target = totalWeight * clamped
+        var accumulated = 0.0
+        for entry in weights {
+            accumulated += entry.weight
+            if accumulated >= target {
+                return entry.utf16Start
+            }
+        }
+        return max(totalUTF16 - 1, 0)
+    }
+
+    /// 给定某个片段的 `utf16Range`（在正文里的偏移范围），按进度估算当前正文 UTF-16 位置。
+    public static func contentPosition(text: String, utf16Range: NSRange, fraction: Double) -> Int {
+        guard utf16Range.length > 0 else { return utf16Range.location }
+        let offset = utf16Offset(in: text, fraction: fraction)
+        let maxOffset = max(utf16Range.length - 1, 0)
+        return utf16Range.location + min(offset, maxOffset)
+    }
+}
+
+/// 根据当前朗读到的正文 UTF-16 字符位置，找到对应的页码下标（0-based）。
+public enum SpeechPageFollower {
+    public static func pageIndex(forUTF16Position position: Int, in pageRanges: [NSRange]) -> Int? {
+        guard !pageRanges.isEmpty else { return nil }
+        let pos = max(position, 0)
+        if let exact = pageRanges.firstIndex(where: { pos >= $0.location && pos < NSMaxRange($0) }) {
+            return exact
+        }
+        if let next = pageRanges.firstIndex(where: { pos < NSMaxRange($0) }) {
+            return next
+        }
+        return pageRanges.count - 1
     }
 }

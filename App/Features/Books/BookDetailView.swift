@@ -337,50 +337,83 @@ private struct BookTableOfContentsView: View {
         return descending ? Array(filtered.reversed()) : filtered
     }
 
+    private var currentChapterID: String? {
+        chapters.first(where: { $0.index == book.durChapterIndex })?.id
+    }
+
     var body: some View {
         ReadingNavigationStack {
-            List(displayedChapters) { chapter in
-                if chapter.isVolume {
-                    Text(chapter.title).font(.headline).foregroundStyle(ReadingTheme.accent)
-                } else {
-                    NavigationLink {
-                        ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
-                    } label: {
-                        HStack(spacing: 12) {
-                            Text("\(chapter.index + 1)")
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                            Text(chapter.title).lineLimit(2)
-                            Spacer()
-                            if chapter.index == book.durChapterIndex {
-                                Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
+            ScrollViewReader { proxy in
+                List(displayedChapters) { chapter in
+                    if chapter.isVolume {
+                        Text(chapter.title).font(.headline).foregroundStyle(ReadingTheme.accent)
+                            .id(chapter.id)
+                    } else {
+                        NavigationLink {
+                            ReaderView(book: book, chapters: chapters, initialIndex: chapter.index, source: source)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text("\(chapter.index + 1)")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
+                                Text(chapter.title).lineLimit(2)
+                                Spacer()
+                                if chapter.index == book.durChapterIndex {
+                                    Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
+                                }
+                                if chapter.isVip { Image(systemName: "lock.fill").foregroundStyle(.orange) }
                             }
-                            if chapter.isVip { Image(systemName: "lock.fill").foregroundStyle(.orange) }
+                        }
+                        .id(chapter.id)
+                    }
+                }
+                .searchable(text: $searchText, prompt: "搜索目录")
+                .navigationTitle("目录")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button("定位", systemImage: "location.circle") {
+                            searchText = ""
+                            DispatchQueue.main.async { scrollToCurrent(proxy, animated: true) }
+                        }
+                        .disabled(currentChapterID == nil)
+                        Button(descending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") {
+                            descending.toggle()
                         }
                     }
                 }
-            }
-            .searchable(text: $searchText, prompt: "搜索目录")
-            .navigationTitle("目录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(descending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") {
-                        descending.toggle()
+                .safeAreaInset(edge: .bottom) {
+                    Button {
+                        searchText = ""
+                        DispatchQueue.main.async { scrollToCurrent(proxy, animated: true) }
+                    } label: {
+                        HStack {
+                            Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
+                            Text(book.durChapterTitle ?? "尚未阅读").lineLimit(1)
+                            Spacer()
+                            Text("\(min(book.durChapterIndex + 1, chapters.count))/\(chapters.count)")
+                                .monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        .font(.caption)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(.bar)
                     }
+                    .buttonStyle(.plain)
+                }
+                .onAppear {
+                    scrollToCurrent(proxy, animated: false)
+                    DispatchQueue.main.async { scrollToCurrent(proxy, animated: false) }
                 }
             }
-            .safeAreaInset(edge: .bottom) {
-                HStack {
-                    Text(book.durChapterTitle ?? "尚未阅读").lineLimit(1)
-                    Spacer()
-                    Text("\(min(book.durChapterIndex + 1, chapters.count))/\(chapters.count)")
-                        .monospacedDigit().foregroundStyle(.secondary)
-                }
-                .font(.caption)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(.bar)
-            }
+        }
+    }
+
+    private func scrollToCurrent(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let id = currentChapterID, displayedChapters.contains(where: { $0.id == id }) else { return }
+        if animated {
+            withAnimation { proxy.scrollTo(id, anchor: .center) }
+        } else {
+            proxy.scrollTo(id, anchor: .center)
         }
     }
 }

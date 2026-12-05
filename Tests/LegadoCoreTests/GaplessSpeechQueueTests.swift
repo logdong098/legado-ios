@@ -99,8 +99,10 @@ struct GaplessSpeechQueueTests {
             return clip
         }
         var started: [Int] = []
+        var durations: [TimeInterval] = []
         var finished = false
         queue.onClipStart = { started.append($0) }
+        queue.onClipStartWithDuration = { _, duration in durations.append(duration) }
         queue.onFinish = { finished = true }
         queue.start(from: 0)
         await waitUntil { output.completions.count == 2 }
@@ -110,6 +112,8 @@ struct GaplessSpeechQueueTests {
             output.finishNext()
         }
         #expect(started == [0, 1, 2, 3, 4])
+        #expect(durations.count == 5)
+        #expect(durations.allSatisfy { $0 > 0.05 })
         #expect(finished)
         #expect(Set(await requested.values) == Set(0..<5))
         #expect(await requested.maxActive <= 2)

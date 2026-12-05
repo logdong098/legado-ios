@@ -77,6 +77,17 @@ struct MultiVoiceSettingsView: View {
             .sorted { $0.role.lineCount != $1.role.lineCount ? $0.role.lineCount > $1.role.lineCount : $0.name < $1.name }
     }
 
+    private var missingDefaultPresetCount: Int {
+        let existing = Set(settings.presets.map(\.voice))
+        return MultiVoiceSettings.fishAudioDefault.presets.filter { !existing.contains($0.voice) }.count
+    }
+
+    private var presetSectionHeader: String {
+        let male = settings.presets.filter { $0.gender == .male }.count
+        let female = settings.presets.filter { $0.gender == .female }.count
+        return "音色库（男 \(male) · 女 \(female)）"
+    }
+
     var body: some View {
         Form {
             Section {
@@ -144,16 +155,21 @@ struct MultiVoiceSettingsView: View {
                 }
                 Button("添加音色", systemImage: "plus") { addPreset() }
                     .disabled(newPresetVoice.trimmingCharacters(in: .whitespaces).isEmpty)
-                Button("补全默认音色库", systemImage: "arrow.counterclockwise") {
+                Button(
+                    missingDefaultPresetCount > 0
+                        ? "补全默认音色库（新增 \(missingDefaultPresetCount) 个）"
+                        : "补全默认音色库",
+                    systemImage: "arrow.counterclockwise"
+                ) {
                     // 保留自己加的音色，只补上默认库里缺的（新版本新增的音色也从这里补进来）。
                     let existing = Set(settings.presets.map(\.voice))
                     settings.presets += MultiVoiceSettings.fishAudioDefault.presets.filter { !existing.contains($0.voice) }
                     saveSettings()
                 }
             } header: {
-                Text("音色库")
+                Text(presetSectionHeader)
             } footer: {
-                Text("新角色按性别从这里挑音色，尽量不重复。默认音色是 Fish Audio 的公开音色。")
+                Text("新角色按性别从这里挑音色，尽量不重复。默认音色包含 Fish Audio 公开通用音色与热门明星音色。")
             }
 
             if let error = preview.errorMessage {

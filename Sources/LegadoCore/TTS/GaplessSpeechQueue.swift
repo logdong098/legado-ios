@@ -199,6 +199,8 @@ public final class GaplessSpeechQueue {
     public typealias Fetch = @Sendable (Int) async throws -> Data
 
     public var onClipStart: ((Int) -> Void)?
+    /// 与 `onClipStart` 同时触发，额外带出该片段的有声时长（不含末尾补的停顿），供边听边看估算句内翻页。
+    public var onClipStartWithDuration: ((Int, TimeInterval) -> Void)?
     public var onFinish: (() -> Void)?
     public var onError: ((Error) -> Void)?
     public private(set) var currentIndex: Int?
@@ -213,11 +215,11 @@ public final class GaplessSpeechQueue {
     private let maxScheduled = 2
     private var playGeneration = 0
     private var fetchGeneration = 0
-    private var ready: [Int: AVAudioPCMBuffer] = [:]
+    private var ready: [Int: DecodedClip] = [:]
     private var inFlight: Set<Int> = []
     private var nextFetch = 0
     private var nextSchedule = 0
-    private var scheduled: [Int] = []
+    private var scheduled: [(index: Int, voicedDuration: TimeInterval)] = []
 
     /// - Parameter pauses: 每个片段播完后补的停顿秒数（段内短、换段长）。
     public init(
@@ -320,7 +322,10 @@ public final class GaplessSpeechQueue {
             do {
                 let data = try await fetch(index)
                 let buffer = try await Task.detached(priority: .userInitiated) {
-                    DecodedClip(buffer: try SpeechAudioProcessor.prepare(data, trailingPause: pause))
+                    let prepared = try SpeechAudioProcessor.prepare(data, trailingPause: pause)
+                    let totalDuration = Double(prepared.frameLength) / SpeechAudioProcessor.outputFormat.sampleRate
+                    let voicedDuration = max(totalDuration - max(pause, 0), 0.05)
+                    return DecodedClip(buffer: prepared, voicedDuration: voicedDuration)
                 }.value
                 return .success(buffer)
             } catch is CancellationError {
@@ -337,7 +342,7 @@ public final class GaplessSpeechQueue {
         inFlight.remove(index)
         switch result {
         case let .success(clip):
-            ready[index] = clip.buffer
+            ready[index] = clip
             scheduleReady()
             pump()
         case let .failure(error):
@@ -347,25 +352,26 @@ public final class GaplessSpeechQueue {
     }
 
     private func scheduleReady() {
-        while scheduled.count < maxScheduled, let buffer = ready[nextSchedule] {
+        while scheduled.count < maxScheduled, let clip = ready[nextSchedule] {
             ready[nextSchedule] = nil
             let index = nextSchedule
             nextSchedule += 1
             let wasIdle = scheduled.isEmpty
-            scheduled.append(index)
+            scheduled.append((index, clip.voicedDuration))
             let generation = playGeneration
-            output.schedule(buffer) { [weak self] in
+            output.schedule(clip.buffer) { [weak self] in
                 self?.clipFinished(index: index, generation: generation)
             }
             if wasIdle {
                 currentIndex = index
                 onClipStart?(index)
+                onClipStartWithDuration?(index, clip.voicedDuration)
             }
         }
     }
 
     private func clipFinished(index: Int, generation: Int) {
-        guard generation == playGeneration, scheduled.first == index else { return }
+        guard generation == playGeneration, scheduled.first?.index == index else { return }
         scheduled.removeFirst()
         if index == count - 1 {
             currentIndex = nil
@@ -373,8 +379,9 @@ public final class GaplessSpeechQueue {
             return
         }
         if let next = scheduled.first {
-            currentIndex = next
-            onClipStart?(next)
+            currentIndex = next.index
+            onClipStart?(next.index)
+            onClipStartWithDuration?(next.index, next.voicedDuration)
         }
         scheduleReady()
         pump()
@@ -383,4 +390,5 @@ public final class GaplessSpeechQueue {
 
 struct DecodedClip: @unchecked Sendable {
     let buffer: AVAudioPCMBuffer
+    let voicedDuration: TimeInterval
 }

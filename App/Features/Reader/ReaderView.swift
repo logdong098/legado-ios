@@ -46,6 +46,7 @@ struct ReaderView: View {
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
     @State private var speechPageIndex = 0
+    @State private var lastSpeechTrackedPage: Int?
     @State private var currentPage = 1
     @State private var totalPages = 1
     @State private var readerRenderRevision = 0
@@ -317,6 +318,7 @@ struct ReaderView: View {
             }
             readerJumpPosition = nil
             readerPageRanges = []
+            lastSpeechTrackedPage = nil
             if needsInitialPosition { readerPosition = model.requestedPosition }
             await model.load(rules: model.usesReplaceRules ? replaceRules.rules : [], prefetchNextChapter: pageAnimation != 3)
             guard !Task.isCancelled else { return }
@@ -355,6 +357,14 @@ struct ReaderView: View {
         }
         .onChange(of: speech.isSpeaking) { _ in
             updateIdleTimer()
+            if !speech.isSpeaking && !speech.isPaused {
+                lastSpeechTrackedPage = nil
+            }
+        }
+        .onChange(of: model.title) { _ in
+            if speech.isSpeaking || speech.isPaused {
+                configureSpeech()
+            }
         }
         .onChange(of: speech.completionCount) { _ in
             if readAloudByPage {
@@ -365,8 +375,21 @@ struct ReaderView: View {
         }
         .onChange(of: speech.currentSegmentIndex) { index in
             guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+            // 分页模式下由 currentCharacterPosition 精确驱动翻页；滚动模式或尚未计算页范围时按段落跳转。
+            guard pageAnimation == 3 || readerPageRanges.isEmpty || speech.currentCharacterPosition == nil else { return }
             readerJumpPosition = nil
             DispatchQueue.main.async { readerJumpPosition = model.paragraphs[index].id }
+        }
+        .onChange(of: speech.currentCharacterPosition) { position in
+            guard let position, speech.isSpeaking, !readAloudByPage, pageAnimation != 3,
+                  !readerPageRanges.isEmpty,
+                  let targetPage = SpeechPageFollower.pageIndex(forUTF16Position: position, in: readerPageRanges) else { return }
+            guard targetPage != lastSpeechTrackedPage else { return }
+            lastSpeechTrackedPage = targetPage
+            guard targetPage != currentPage - 1 else { return }
+            let targetPosition = readerPageRanges[targetPage].location
+            readerJumpPosition = nil
+            DispatchQueue.main.async { readerJumpPosition = targetPosition }
         }
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
@@ -1626,10 +1649,15 @@ struct ReaderView: View {
         case 13:
             isAutoReading = false
             configureSpeech()
-            if let engine = selectedHTTPEngine {
-                speech.pauseOrResumeHTTP(engine: engine, text: model.content, continuesAcrossChapters: true)
+            if speech.isSpeaking || speech.isPaused {
+                if let engine = selectedHTTPEngine {
+                    speech.pauseOrResumeHTTP(engine: engine, text: model.content, continuesAcrossChapters: true)
+                } else {
+                    speech.pauseOrResume(text: model.content, continuesAcrossChapters: true)
+                }
             } else {
-                speech.pauseOrResume(text: model.content, continuesAcrossChapters: true)
+                scheduleSpeechTimer()
+                startConfiguredSpeech()
             }
         default: break
         }
@@ -1828,94 +1856,132 @@ struct ReaderView: View {
 
     private var tableOfContents: some View {
         ReadingNavigationStack {
-            List {
-                Section {
-                    ForEach(tocChapters) { chapter in
-                        if chapter.isVolume {
-                            HStack(spacing: 10) {
-                                Image(systemName: "books.vertical.fill")
-                                Text(chapter.title).font(.headline)
-                                Spacer()
-                            }
-                            .foregroundStyle(ReadingTheme.accent)
-                            .padding(.vertical, 4)
-                            .listRowBackground(ReadingTheme.accent.opacity(0.07))
-                        } else {
-                            let isCurrent = chapter.id == model.currentChapter?.id
-                            Button {
-                                guard let index = model.chapters.firstIndex(where: { $0.id == chapter.id }) else { return }
-                                stopSpeechIfNeeded()
-                                saveProgress(immediate: true)
-                                readerJumpPosition = nil
-                                model.select(index: index)
-                                readerPosition = 0
-                                showsTableOfContents = false
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Text(tocChapterNumber(chapter))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(isCurrent ? ReadingTheme.accent : .secondary)
-                                        .frame(width: 30, alignment: .trailing)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(chapter.title)
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(2)
-                                        if isCurrent {
-                                            HStack(spacing: 6) {
-                                                Text("正在阅读")
-                                                ProgressView(value: chapterProgress)
-                                                    .tint(ReadingTheme.accent)
+            ScrollViewReader { proxy in
+                List {
+                    Section {
+                        ForEach(tocChapters) { chapter in
+                            if chapter.isVolume {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "books.vertical.fill")
+                                    Text(chapter.title).font(.headline)
+                                    Spacer()
+                                }
+                                .foregroundStyle(ReadingTheme.accent)
+                                .padding(.vertical, 4)
+                                .listRowBackground(ReadingTheme.accent.opacity(0.07))
+                                .id(chapter.id)
+                            } else {
+                                let isCurrent = chapter.id == model.currentChapter?.id
+                                Button {
+                                    guard let index = model.chapters.firstIndex(where: { $0.id == chapter.id }) else { return }
+                                    stopSpeechIfNeeded()
+                                    saveProgress(immediate: true)
+                                    readerJumpPosition = nil
+                                    model.select(index: index)
+                                    readerPosition = 0
+                                    showsTableOfContents = false
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Text(tocChapterNumber(chapter))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(isCurrent ? ReadingTheme.accent : .secondary)
+                                            .frame(width: 30, alignment: .trailing)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(chapter.title)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(2)
+                                            if isCurrent {
+                                                HStack(spacing: 6) {
+                                                    Text("正在阅读")
+                                                    ProgressView(value: chapterProgress)
+                                                        .tint(ReadingTheme.accent)
+                                                }
+                                                .font(.caption2)
+                                                .foregroundStyle(ReadingTheme.accent)
                                             }
-                                            .font(.caption2)
-                                            .foregroundStyle(ReadingTheme.accent)
+                                        }
+                                        Spacer(minLength: 8)
+                                        if isCurrent {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(ReadingTheme.accent)
                                         }
                                     }
-                                    Spacer(minLength: 8)
-                                    if isCurrent {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .foregroundStyle(ReadingTheme.accent)
-                                    }
+                                    .padding(.vertical, 4)
                                 }
-                                .padding(.vertical, 4)
+                                .buttonStyle(.plain)
+                                .listRowBackground(isCurrent ? ReadingTheme.accent.opacity(0.08) : Color.clear)
+                                .id(chapter.id)
+                            }
+                        }
+                    } header: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text(book.name).font(.headline).lineLimit(1)
+                                Spacer()
+                                Text("\(tocReadableChapterCount) 章")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            ProgressView(value: chapterProgress)
+                                .tint(ReadingTheme.accent)
+                            Button {
+                                tocSearch = ""
+                                DispatchQueue.main.async {
+                                    scrollTOCToCurrentChapter(proxy, animated: true)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "location.fill")
+                                    Text("第 \(max(model.currentIndex + 1, 1)) 章 · \(Int(chapterProgress * 100))%")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(ReadingTheme.accent)
                             }
                             .buttonStyle(.plain)
-                            .listRowBackground(isCurrent ? ReadingTheme.accent.opacity(0.08) : Color.clear)
                         }
+                        .textCase(nil)
+                        .padding(.vertical, 4)
                     }
-                } header: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(book.name).font(.headline).lineLimit(1)
-                            Spacer()
-                            Text("\(tocReadableChapterCount) 章")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        ProgressView(value: chapterProgress)
-                            .tint(ReadingTheme.accent)
-                        Text("第 \(max(model.currentIndex + 1, 1)) 章 · \(Int(chapterProgress * 100))%")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .textCase(nil)
-                    .padding(.vertical, 4)
                 }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("目录")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $tocSearch, prompt: "搜索章节")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { showsTableOfContents = false } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(tocDescending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") {
-                        tocDescending.toggle()
+                .listStyle(.insetGrouped)
+                .navigationTitle("目录")
+                .navigationBarTitleDisplayMode(.inline)
+                .searchable(text: $tocSearch, prompt: "搜索章节")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("关闭") { showsTableOfContents = false } }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button("定位", systemImage: "location.circle") {
+                            tocSearch = ""
+                            DispatchQueue.main.async {
+                                scrollTOCToCurrentChapter(proxy, animated: true)
+                            }
+                        }
+                        .disabled(model.currentChapter == nil)
+                        Button(tocDescending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") {
+                            tocDescending.toggle()
+                        }
+                    }
+                }
+                .onAppear {
+                    scrollTOCToCurrentChapter(proxy, animated: false)
+                    DispatchQueue.main.async {
+                        scrollTOCToCurrentChapter(proxy, animated: false)
                     }
                 }
             }
         }
         .readingPresentationDetents([.medium, .large])
         .readingPresentationDragIndicator()
+    }
+
+    private func scrollTOCToCurrentChapter(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let currentID = model.currentChapter?.id,
+              tocChapters.contains(where: { $0.id == currentID }) else { return }
+        if animated {
+            withAnimation { proxy.scrollTo(currentID, anchor: .center) }
+        } else {
+            proxy.scrollTo(currentID, anchor: .center)
+        }
     }
 
     private var tocReadableChapterCount: Int {
@@ -2091,6 +2157,9 @@ struct ReaderView: View {
     }
 
     private func startConfiguredSpeech() {
+        // 每次开始（含自动翻到下一章、锁屏切章）都刷新书名/当前章节名，确保通知栏显示最新章节。
+        configureSpeech()
+        lastSpeechTrackedPage = nil
         if readAloudByPage {
             guard !readerPageRanges.isEmpty else {
                 guard !model.content.isEmpty else { return }
@@ -2111,19 +2180,34 @@ struct ReaderView: View {
             return
         }
         let start = model.paragraphs.lastIndex(where: { $0.id <= readerPosition }) ?? 0
-        let text = model.paragraphs.indices.contains(start)
-            ? model.paragraphs[start...].map(\.text).joined(separator: "\n")
-            : model.content
+        let spokenParagraphs: [(text: String, utf16Offset: Int)] = model.paragraphs.indices.contains(start)
+            ? model.paragraphs[start...].compactMap { paragraph in
+                let trimmed = paragraph.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let leadTrim = paragraph.text.prefix { $0.isWhitespace || $0.isNewline }.utf16.count
+                return (trimmed, paragraph.id + leadTrim)
+            }
+            : []
+        let text = spokenParagraphs.isEmpty
+            ? model.content
+            : spokenParagraphs.map(\.text).joined(separator: "\n")
+        let offsets = spokenParagraphs.map(\.utf16Offset)
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
                 text: text,
                 continuesAcrossChapters: true,
-                segmentIndexOffset: start
+                segmentIndexOffset: start,
+                paragraphUTF16Offsets: offsets
             )
             prefetchNextChapterSpeech(engine: engine)
         } else {
-            speech.speak(text, continuesAcrossChapters: true, segmentIndexOffset: start)
+            speech.speak(
+                text,
+                continuesAcrossChapters: true,
+                segmentIndexOffset: start,
+                paragraphUTF16Offsets: offsets
+            )
         }
     }
 

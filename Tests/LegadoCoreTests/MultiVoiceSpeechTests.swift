@@ -298,4 +298,101 @@ struct MultiVoiceSpeechTests {
         _ = MultiVoicePlanner.plan(paragraphs: ["天黑了。"], settings: .init(isEnabled: true), cast: &cast)
         #expect(Set(cast.roles.keys) == ["林风", "口水"])
     }
+
+    @Test func fishAudioDefaultIncludesDiverseAndCelebrityVoicesWithoutDuplicates() {
+        let presets = MultiVoiceSettings.fishAudioDefault.presets
+        let voices = presets.map(\.voice)
+        #expect(Set(voices).count == voices.count)
+        let maleCount = presets.filter { $0.gender == .male }.count
+        let femaleCount = presets.filter { $0.gender == .female }.count
+        #expect(maleCount >= 25)
+        #expect(femaleCount >= 25)
+        let names = Set(presets.map(\.name))
+        #expect(names.contains("周杰伦"))
+        #expect(names.contains("郭德纲"))
+        #expect(names.contains("杨幂"))
+        #expect(names.contains("刘亦菲"))
+        #expect(presets.allSatisfy { $0.voice.count == 32 })
+    }
+
+    @Test func surnameWangDoesNotOverrideFemaleGivenNameWhileKingTitleIsMale() {
+        #expect(DialogueSpeakerAttributor.guessGender(name: "王雪") == .female)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "王小敏") == .female)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "王姐姐") == .female)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "秦王") == .male)
+        #expect(DialogueSpeakerAttributor.guessGender(name: "魔王") == .male)
+    }
+
+    @Test func extractsGenderFromNarrationIdentityPronounsAppearanceAndSelfReference() {
+        var attributor = DialogueSpeakerAttributor()
+        let segments = attributor.attribute(paragraphs: [
+            "窗外飘着细雨，苏沐雪走进院子，她轻轻合上油纸伞。",
+            "那名白衣女子名叫林清浅，一袭长裙随风轻扬。",
+            "张铁摸了摸胡茬，他大步走向柜台。",
+            "“你到底还要瞒我多久？”一个女子的声音带着哭腔。",
+            "“站住！”一个低沉的男声从暗处传来。",
+            "阿离冷哼一声：“本宫岂会怕你？”",
+            "林清浅问：“你没事吧？”",
+            "苏沐雪微笑道：“无妨。”",
+            "张铁喊道：“快过来！”"
+        ])
+        #expect(attributor.knownGenders["苏沐雪"] == .female)
+        #expect(attributor.knownGenders["林清浅"] == .female)
+        #expect(attributor.knownGenders["张铁"] == .male)
+        #expect(attributor.knownGenders["阿离"] == .female)
+
+        let femaleUnattributed = segments.first { $0.text == "你到底还要瞒我多久？" }
+        #expect(femaleUnattributed?.speaker == nil)
+        #expect(femaleUnattributed?.gender == .female)
+
+        let maleUnattributed = segments.first { $0.text == "站住！" }
+        #expect(maleUnattributed?.speaker == nil)
+        #expect(maleUnattributed?.gender == .male)
+    }
+
+    @Test func extractsGenderFromAddresseeVocativeAndMidChapterEvidence() {
+        let settings = MultiVoiceSettings(isEnabled: true, narratorVoice: "n", unknownDialogueVoice: "m0", presets: [
+            .init(voice: "m0", name: "男0", gender: .male),
+            .init(voice: "m1", name: "男1", gender: .male),
+            .init(voice: "f1", name: "女1", gender: .female)
+        ])
+        var cast = MultiVoiceBookCast()
+        let items = MultiVoicePlanner.plan(
+            paragraphs: [
+                "阿青说：“我们先出发。”",
+                "林风对阿青说：“师妹，小心前面。”",
+                "阿青俏脸微红，她轻轻点头。"
+            ],
+            settings: settings,
+            cast: &cast
+        )
+        #expect(cast.roles["阿青"]?.gender == .female)
+        // 本章后段确认性别后，本章第一句也同步用女声音色。
+        let firstAqingLine = items.first { $0.text == "我们先出发。" }
+        #expect(firstAqingLine?.voice == "f1")
+    }
+
+    @Test func splitWithRangesTracksExactUTF16Positions() {
+        let paragraph = "林风笑道：“客官，请进。”说完转身离开。"
+        let parts = DialogueSpeakerAttributor.splitWithRanges(paragraph)
+        let ns = paragraph as NSString
+        #expect(parts.count == 3)
+        #expect(ns.substring(with: parts[0].utf16Range) == "林风笑道：")
+        #expect(ns.substring(with: parts[1].utf16Range) == "客官，请进。")
+        #expect(ns.substring(with: parts[2].utf16Range) == "说完转身离开。")
+    }
+
+    @Test func progressEstimatorTurnsPageMidSentenceWhenCrossingPageBoundary() {
+        // 一句长话从第 1 页末尾（UTF-16 0..<10）跨到第 2 页（10..<30）。
+        let text = "林风推开客栈的大门，缓步走到柜台前放下碎银子。"
+        let range = NSRange(location: 0, length: text.utf16.count)
+        let pages = [NSRange(location: 0, length: 10), NSRange(location: 10, length: text.utf16.count - 10)]
+
+        let startPos = SpeechProgressEstimator.contentPosition(text: text, utf16Range: range, fraction: 0.05)
+        #expect(SpeechPageFollower.pageIndex(forUTF16Position: startPos, in: pages) == 0)
+
+        let midPos = SpeechProgressEstimator.contentPosition(text: text, utf16Range: range, fraction: 0.55)
+        #expect(midPos >= 10)
+        #expect(SpeechPageFollower.pageIndex(forUTF16Position: midPos, in: pages) == 1)
+    }
 }

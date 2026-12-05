@@ -122,31 +122,56 @@ private struct LocalBookTableOfContentsView: View {
         return descending ? Array(filtered.reversed()) : filtered
     }
 
+    private var currentChapterID: String? {
+        chapters.first(where: { $0.index == book.durChapterIndex })?.id
+    }
+
     var body: some View {
         ReadingNavigationStack {
-            List(displayed) { chapter in
-                NavigationLink {
-                    ReaderView(book: book, chapters: chapters, initialIndex: chapter.index)
-                } label: {
-                    HStack {
-                        Text("\(chapter.index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
-                        Text(chapter.title).lineLimit(2)
-                        Spacer()
-                        if chapter.index == book.durChapterIndex {
-                            Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
+            ScrollViewReader { proxy in
+                List(displayed) { chapter in
+                    NavigationLink {
+                        ReaderView(book: book, chapters: chapters, initialIndex: chapter.index)
+                    } label: {
+                        HStack {
+                            Text("\(chapter.index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 42, alignment: .trailing)
+                            Text(chapter.title).lineLimit(2)
+                            Spacer()
+                            if chapter.index == book.durChapterIndex {
+                                Image(systemName: "location.fill").foregroundStyle(ReadingTheme.accent)
+                            }
                         }
                     }
+                    .id(chapter.id)
+                }
+                .searchable(text: $query, prompt: "搜索目录")
+                .navigationTitle("目录")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button("定位", systemImage: "location.circle") {
+                            query = ""
+                            DispatchQueue.main.async { scrollToCurrent(proxy, animated: true) }
+                        }
+                        .disabled(currentChapterID == nil)
+                        Button(descending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") { descending.toggle() }
+                    }
+                }
+                .onAppear {
+                    scrollToCurrent(proxy, animated: false)
+                    DispatchQueue.main.async { scrollToCurrent(proxy, animated: false) }
                 }
             }
-            .searchable(text: $query, prompt: "搜索目录")
-            .navigationTitle("目录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(descending ? "正序" : "倒序", systemImage: "arrow.up.arrow.down") { descending.toggle() }
-                }
-            }
+        }
+    }
+
+    private func scrollToCurrent(_ proxy: ScrollViewProxy, animated: Bool) {
+        guard let id = currentChapterID, displayed.contains(where: { $0.id == id }) else { return }
+        if animated {
+            withAnimation { proxy.scrollTo(id, anchor: .center) }
+        } else {
+            proxy.scrollTo(id, anchor: .center)
         }
     }
 }
