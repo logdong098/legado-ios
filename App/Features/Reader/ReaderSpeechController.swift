@@ -125,10 +125,12 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     /// 与 httpSegments 一一对应：每个片段用的音色（空 = 引擎默认）、所属段落下标、在正文中的 UTF-16 范围。
     private var httpVoices: [String] = []
     private var httpParagraphIndices: [Int] = []
+    private var httpSourceParagraphIndices: [Int] = []
     private var httpRanges: [NSRange] = []
     private var httpSegmentIndex = 0
     private var httpEngine: HttpTTS?
     private var systemSegments: [String] = []
+    private var systemSourceParagraphIndices: [Int] = []
     private var systemRanges: [NSRange] = []
     private var systemSegmentIndex = 0
     private var segmentIndexOffset = 0
@@ -202,7 +204,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         speakHTTP(engine: engine, text: text, continuesAcrossChapters: continuesAcrossChapters)
     }
 
-    func stop() {
+    func stop(deactivatingSession: Bool = true) {
         stopProgressTicker()
         gaplessQueue?.stop()
         gaplessQueue = nil
@@ -227,19 +229,29 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         httpSegments = []
         httpVoices = []
         httpParagraphIndices = []
+        httpSourceParagraphIndices = []
         httpRanges = []
         httpSegmentIndex = 0
         httpEngine = nil
         systemSegments = []
+        systemSourceParagraphIndices = []
         systemRanges = []
         systemSegmentIndex = 0
         segmentIndexOffset = 0
+        currentSegmentIndex = 0
         currentCharacterPosition = nil
         continuesAcrossChapters = false
         isSpeaking = false
         isPaused = false
-        updateNowPlaying()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivatingSession {
+            updateNowPlaying()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    /// 翻页或切章过渡时停止当前播放，保持音频会话与后台保活，避免音频引擎反复重建或通知栏闪烁。
+    func stopForTransition() {
+        stop(deactivatingSession: false)
     }
 
     func configure(
@@ -277,9 +289,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         _ text: String,
         continuesAcrossChapters: Bool = false,
         segmentIndexOffset: Int = 0,
-        paragraphUTF16Offsets: [Int] = []
+        paragraphUTF16Offsets: [Int] = [],
+        paragraphIndices: [Int] = []
     ) {
-        stop()
+        stop(deactivatingSession: false)
         errorMessage = nil
         activateAudioSession()
         self.continuesAcrossChapters = continuesAcrossChapters
@@ -289,6 +302,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         systemSegments = segments(for: text)
         guard !systemSegments.isEmpty else { return }
+        systemSourceParagraphIndices = paragraphIndices.count == systemSegments.count ? paragraphIndices : []
         if !readByPage, paragraphUTF16Offsets.count == systemSegments.count {
             systemRanges = zip(paragraphUTF16Offsets, systemSegments).map { offset, segment in
                 NSRange(location: offset, length: segment.utf16.count)
@@ -306,9 +320,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         text: String,
         continuesAcrossChapters: Bool = false,
         segmentIndexOffset: Int = 0,
-        paragraphUTF16Offsets: [Int] = []
+        paragraphUTF16Offsets: [Int] = [],
+        paragraphIndices: [Int] = []
     ) {
-        stop()
+        stop(deactivatingSession: false)
         errorMessage = nil
         activateAudioSession()
         self.continuesAcrossChapters = continuesAcrossChapters
@@ -317,6 +332,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         httpSegments = plan.map(\.text)
         httpVoices = plan.map(\.voice)
         httpParagraphIndices = plan.map(\.paragraphIndex)
+        httpSourceParagraphIndices = paragraphIndices
         if !readByPage, !paragraphUTF16Offsets.isEmpty {
             httpRanges = plan.map { item in
                 guard paragraphUTF16Offsets.indices.contains(item.paragraphIndex) else {
@@ -470,10 +486,17 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         return (httpSegments[index], httpVoices.indices.contains(index) ? httpVoices[index] : "")
     }
 
+    private func resolvedHTTPParagraphIndex(for segmentIndex: Int) -> Int {
+        let local = httpParagraphIndices.indices.contains(segmentIndex) ? httpParagraphIndices[segmentIndex] : segmentIndex
+        if httpSourceParagraphIndices.indices.contains(local) {
+            return httpSourceParagraphIndices[local]
+        }
+        return segmentIndexOffset + local
+    }
+
     private func gaplessClipStarted(_ index: Int, voicedDuration: TimeInterval?) {
         httpSegmentIndex = index
-        let paragraph = httpParagraphIndices.indices.contains(index) ? httpParagraphIndices[index] : index
-        currentSegmentIndex = segmentIndexOffset + paragraph
+        currentSegmentIndex = resolvedHTTPParagraphIndex(for: index)
         if httpRanges.indices.contains(index), httpRanges[index].length > 0 {
             let range = httpRanges[index]
             currentCharacterPosition = range.location
@@ -686,7 +709,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         )
         utterance.pitchMultiplier = 1
         synthesizer.speak(utterance)
-        currentSegmentIndex = segmentIndexOffset + systemSegmentIndex
+        currentSegmentIndex = systemSourceParagraphIndices.indices.contains(systemSegmentIndex)
+            ? systemSourceParagraphIndices[systemSegmentIndex]
+            : (segmentIndexOffset + systemSegmentIndex)
         if systemRanges.indices.contains(systemSegmentIndex), systemRanges[systemSegmentIndex].length > 0 {
             currentCharacterPosition = systemRanges[systemSegmentIndex].location
         }
@@ -779,10 +804,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         stopProgressTicker()
         let text = httpSegments[httpSegmentIndex]
         let voice = httpVoices.indices.contains(httpSegmentIndex) ? httpVoices[httpSegmentIndex] : ""
-        let paragraph = httpParagraphIndices.indices.contains(httpSegmentIndex)
-            ? httpParagraphIndices[httpSegmentIndex]
-            : httpSegmentIndex
-        currentSegmentIndex = segmentIndexOffset + paragraph
+        currentSegmentIndex = resolvedHTTPParagraphIndex(for: httpSegmentIndex)
         if httpRanges.indices.contains(httpSegmentIndex), httpRanges[httpSegmentIndex].length > 0 {
             currentCharacterPosition = httpRanges[httpSegmentIndex].location
         }
@@ -965,7 +987,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     private func finishNaturally() {
         let shouldContinue = continuesAcrossChapters
-        stop()
+        stop(deactivatingSession: !shouldContinue)
         if shouldContinue { completionCount += 1 }
     }
 

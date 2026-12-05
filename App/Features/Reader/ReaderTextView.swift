@@ -55,6 +55,7 @@ struct ReaderTextView: UIViewRepresentable {
     let foregroundColor: UIColor
     let requestedPosition: Int
     let jumpPosition: Int?
+    var jumpID: Int = 0
     let renderRevision: Int
     @Binding var readerPosition: Int
     @Binding var pageRanges: [NSRange]
@@ -71,6 +72,7 @@ struct ReaderTextView: UIViewRepresentable {
     let onDeferredRender: () -> Void
     let onCancelNextLoading: () -> Void
     let onPageChanged: () -> Void
+    var onUserTurnedPage: ((Int) -> Void)? = nil
     let onTapAction: (Int) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -216,11 +218,9 @@ struct ReaderTextView: UIViewRepresentable {
                 coordinator?.reportPageRanges(in: view)
             }
         }
-        if let jumpPosition, context.coordinator.lastJumpPosition != jumpPosition {
-            context.coordinator.lastJumpPosition = jumpPosition
+        if let jumpPosition, context.coordinator.lastJumpID != jumpID {
+            context.coordinator.lastJumpID = jumpID
             context.coordinator.scroll(to: jumpPosition, in: view)
-        } else if jumpPosition == nil {
-            context.coordinator.lastJumpPosition = nil
         }
         context.coordinator.updateLoadingFooter(in: view, visible: isLoadingNextChapter)
         context.coordinator.updateAutoRead(
@@ -252,7 +252,7 @@ struct ReaderTextView: UIViewRepresentable {
         var previousBodyEnd: Int?
         var continuationSectionStart: Int?
         var continuationBodyStart: Int?
-        var lastJumpPosition: Int?
+        var lastJumpID = 0
         private(set) var layoutGeneration = 0
         var lastViewportSize = CGSize.zero
         private var isAutoReading = false
@@ -442,6 +442,8 @@ struct ReaderTextView: UIViewRepresentable {
                 let glyph = view.layoutManager.glyphIndexForCharacter(at: location)
                 if self.usesLinePages, let index = self.linePageIndex(containingGlyph: glyph, in: view) {
                     view.setContentOffset(self.offset(of: index, in: view), animated: false)
+                    self.reportPage(in: view)
+                    self.updatePageMask(in: view)
                     return
                 }
                 var point = view.layoutManager.boundingRect(
@@ -928,6 +930,10 @@ struct ReaderTextView: UIViewRepresentable {
             default:
                 view.setContentOffset(CGPoint(x: 0, y: target), animated: true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) { [weak self] in self?.isTurningPage = false }
+            }
+            let targetPosition = contentCharacter(at: CGPoint(x: 0, y: target), in: view)
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onUserTurnedPage?(targetPosition)
             }
         }
 

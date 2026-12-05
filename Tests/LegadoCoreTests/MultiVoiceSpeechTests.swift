@@ -306,12 +306,16 @@ struct MultiVoiceSpeechTests {
         let maleCount = presets.filter { $0.gender == .male }.count
         let femaleCount = presets.filter { $0.gender == .female }.count
         #expect(maleCount >= 25)
-        #expect(femaleCount >= 25)
+        #expect(femaleCount >= 45)
         let names = Set(presets.map(\.name))
         #expect(names.contains("周杰伦"))
         #expect(names.contains("郭德纲"))
         #expect(names.contains("杨幂"))
         #expect(names.contains("刘亦菲"))
+        #expect(names.contains("清纯少女"))
+        #expect(names.contains("高冷御姐"))
+        #expect(names.contains("灵动少女"))
+        #expect(names.contains("温柔邻家女孩"))
         #expect(presets.allSatisfy { $0.voice.count == 32 })
     }
 
@@ -394,5 +398,120 @@ struct MultiVoiceSpeechTests {
         let midPos = SpeechProgressEstimator.contentPosition(text: text, utf16Range: range, fraction: 0.55)
         #expect(midPos >= 10)
         #expect(SpeechPageFollower.pageIndex(forUTF16Position: midPos, in: pages) == 1)
+    }
+
+    @Test func textSlicerStartsFromCurrentPageWithoutRewindingIntoPreviousPage() {
+        let paragraphs: [(id: Int, text: String)] = [
+            (0, "第一段。"),
+            (5, "　　前半段在第一页，后半段在第二页。"),
+            (24, "第三段继续。")
+        ]
+        // 第 2 页首字位于第 2 段中间（offset = 15，指向「后半段在第二页。」）。
+        let sliced = SpeechTextSlicer.slice(paragraphs: paragraphs, fromUTF16Position: 15)
+        #expect(sliced == [
+            .init(text: "后半段在第二页。", utf16Offset: 15, paragraphIndex: 1),
+            .init(text: "第三段继续。", utf16Offset: 24, paragraphIndex: 2)
+        ])
+
+        // 落在段落末尾标点上时，跳过无字碎片，直接从下一段起播。
+        let atPunctuation = SpeechTextSlicer.slice(paragraphs: paragraphs, fromUTF16Position: 22)
+        #expect(atPunctuation == [
+            .init(text: "第三段继续。", utf16Offset: 24, paragraphIndex: 2)
+        ])
+
+        // 从章首起播时自动去掉全角缩进并保留准确偏移。
+        let fromStart = SpeechTextSlicer.slice(paragraphs: paragraphs, fromUTF16Position: 0)
+        #expect(fromStart.map(\.utf16Offset) == [0, 7, 24])
+    }
+
+    @Test func voicePickerMatchesRolePersonaAndAvoidsSameChapterCollision() {
+        let settings = MultiVoiceSettings(
+            isEnabled: true,
+            narratorVoice: "narrator",
+            unknownDialogueVoice: "narrator",
+            presets: [
+                .init(voice: "narrator", name: "温暖旁白（男）", gender: .male),
+                .init(voice: "m_young", name: "清澈少年", gender: .male),
+                .init(voice: "m_mature", name: "温和大叔", gender: .male),
+                .init(voice: "m_elder", name: "慈祥老人", gender: .male),
+                .init(voice: "m_comic", name: "郭德纲", gender: .male),
+                .init(voice: "f_young", name: "灵动少女", gender: .female),
+                .init(voice: "f_child", name: "小女孩", gender: .female),
+                .init(voice: "f_doc", name: "纪录片女声", gender: .female)
+            ]
+        )
+        var cast = MultiVoiceBookCast()
+        _ = MultiVoicePlanner.plan(
+            paragraphs: [
+                "苏晴说：“你好。”",
+                "小丫头笑道：“姐姐好！”",
+                "老爷爷缓缓道：“坐吧。”",
+                "王大叔问：“吃饭了吗？”",
+                "叶公子说：“刚吃完。”"
+            ],
+            settings: settings,
+            cast: &cast
+        )
+        #expect(cast.roles["苏晴"]?.voice == "f_young")
+        #expect(cast.roles["小丫头"]?.voice == "f_child")
+        #expect(cast.roles["老爷爷"]?.voice == "m_elder")
+        #expect(cast.roles["王大叔"]?.voice == "m_mature")
+        #expect(cast.roles["叶公子"]?.voice == "m_young")
+    }
+
+    @Test func voicePickerAvoidsCollisionWithinSameChapterEvenWhenPoolIsSmall() {
+        let settings = MultiVoiceSettings(
+            isEnabled: true,
+            narratorVoice: "n",
+            unknownDialogueVoice: "",
+            presets: [
+                .init(voice: "f1", name: "灵动少女", gender: .female),
+                .init(voice: "f2", name: "温柔邻家女孩", gender: .female)
+            ]
+        )
+        // 旧章里已经有两个角色占用了 f1 和 f2，新章里的两个新女角仍必须互不撞音。
+        var cast = MultiVoiceBookCast(roles: [
+            "旧角色甲": .init(gender: .female, voice: "f1"),
+            "旧角色乙": .init(gender: .female, voice: "f2")
+        ])
+        _ = MultiVoicePlanner.plan(
+            paragraphs: [
+                "林清浅说：“你来了。”",
+                "苏沐雪笑道：“嗯。”"
+            ],
+            settings: settings,
+            cast: &cast
+        )
+        #expect(cast.roles["林清浅"]?.voice != cast.roles["苏沐雪"]?.voice)
+        #expect(Set([cast.roles["林清浅"]?.voice, cast.roles["苏沐雪"]?.voice]) == Set(["f1", "f2"]))
+    }
+
+    @Test func voicePickerHealsDeletedOrNarratorCollidingAutoAssignedVoice() {
+        let settings = MultiVoiceSettings(
+            isEnabled: true,
+            narratorVoice: "n",
+            unknownDialogueVoice: "",
+            presets: [
+                .init(voice: "n", name: "温暖旁白（男）", gender: .male),
+                .init(voice: "f1", name: "温柔女声", gender: .female)
+            ]
+        )
+        var cast = MultiVoiceBookCast(roles: [
+            "苏晴": .init(gender: .female, voice: "deleted_voice", isUserAssigned: false),
+            "林雪": .init(gender: .female, voice: "n", isUserAssigned: false),
+            "手动角色": .init(gender: .female, voice: "deleted_voice", isUserAssigned: true)
+        ])
+        _ = MultiVoicePlanner.plan(
+            paragraphs: [
+                "苏晴说：“一。”",
+                "林雪说：“二。”",
+                "手动角色说：“三。”"
+            ],
+            settings: settings,
+            cast: &cast
+        )
+        #expect(cast.roles["苏晴"]?.voice == "f1")
+        #expect(cast.roles["林雪"]?.voice == "f1")
+        #expect(cast.roles["手动角色"]?.voice == "deleted_voice")
     }
 }

@@ -1036,6 +1036,25 @@ public struct MultiVoiceSettings: Codable, Hashable, Sendable {
             .init(voice: "fbe02f8306fc4d3d915e9871722a39d5", name: "柔美故事女声", gender: .female),
             .init(voice: "5b50d7ae59f24c0cb447599df8ae34ab", name: "乖巧甜妹", gender: .female),
             .init(voice: "3f43595927244394858adeefd39293d1", name: "知性干练女声", gender: .female),
+            // 年轻特色女声（不同声线与气质）
+            .init(voice: "23e171c3bbaa4642badf9c98ca31835c", name: "清纯少女", gender: .female),
+            .init(voice: "30ad478e008b4142babab2675dac1834", name: "纯真甜美少女", gender: .female),
+            .init(voice: "2c0b44c053ed40788650a9d9d90d1f20", name: "清新自然少女", gender: .female),
+            .init(voice: "5d2a756ccac542bcbac869e2e55b70ed", name: "清脆电台女生", gender: .female),
+            .init(voice: "e069bd47f75d49a1bf6b8c7857f24ecd", name: "古风温婉女声", gender: .female),
+            .init(voice: "8a88ef7d77d748e59879d8994e216e01", name: "娇俏御姐", gender: .female),
+            .init(voice: "6d3b9742ddb841088cb9ff2dd43fa1a2", name: "高冷御姐", gender: .female),
+            .init(voice: "bc948aa451b749bc827ccc2fd816b3e9", name: "柔和酷飒女生", gender: .female),
+            .init(voice: "901be428c02c44a6b42127df1385658e", name: "慵懒迷人御姐", gender: .female),
+            .init(voice: "8b1b2413e55e495f82471aa2248561c3", name: "清亮女青年", gender: .female),
+            .init(voice: "7708bff4633b4f55a636fa8075160eca", name: "灵动少女", gender: .female),
+            .init(voice: "efe56a050d564d57952c3fbe357bb2a4", name: "轻柔气感少女", gender: .female),
+            .init(voice: "9f04aa1c1c324905bd31fb93711df970", name: "元气少女", gender: .female),
+            .init(voice: "4adf7a16833c4fdbbf480dd3e5c96b3d", name: "俏皮傲娇少女", gender: .female),
+            .init(voice: "4ae5b547861144abb41c7c87da293a32", name: "慵懒软萌少女", gender: .female),
+            .init(voice: "3a99915e9272401798af1054f78168f3", name: "温柔邻家女孩", gender: .female),
+            .init(voice: "e855dc04a51f48549b484e41c4d4d4cc", name: "甜美台湾女生", gender: .female),
+            .init(voice: "aca922eff5f0446fbfd395fe03e48f35", name: "明媚温柔少女", gender: .female),
             // 明星/名人女声
             .init(voice: "3b55b3d84d2f453a98d8ca9bb24182d6", name: "邓紫棋", gender: .female),
             .init(voice: "9cb8c56838094a7ab0fcd2ec355316b9", name: "刘亦菲", gender: .female),
@@ -1055,6 +1074,101 @@ public struct MultiVoiceSettings: Codable, Hashable, Sendable {
     public func presetName(for voice: String) -> String {
         if voice.isEmpty { return "引擎默认" }
         return presets.first { $0.voice == voice }?.name ?? voice
+    }
+}
+
+/// 角色与音色的年龄/气质画像，用来让自动选音色更贴合人物（如少女配年轻女声、老人配苍老音色）。
+public enum SpeechVoicePersona: String, Codable, Hashable, Sendable {
+    case young
+    case mature
+    case elder
+    case child
+    case narratorLike
+
+    private static let childRoleMarkers = [
+        "小女孩", "小男孩", "孩童", "小孩", "幼童", "娃娃", "宝宝", "童子", "小丫头", "小丫鬟", "小屁孩", "小娃娃", "妞妞", "豆豆", "团子"
+    ]
+    private static let elderRoleMarkers = [
+        "老头", "老汉", "老者", "老翁", "爷爷", "奶奶", "外公", "外婆", "婆婆", "老太太", "老妇", "老妪",
+        "老祖", "太后", "老夫人", "太爷", "老先生", "老衲", "老僧", "老道", "老掌柜", "长老", "老魔", "老怪", "老朽", "老管家", "嬷嬷"
+    ]
+    private static let matureRoleMarkers = [
+        "大叔", "大伯", "叔父", "伯父", "父亲", "爸爸", "爹爹", "舅舅", "老爷", "掌柜", "将军", "元帅", "统领",
+        "皇帝", "皇上", "陛下", "王爷", "亲王", "宗主", "门主", "帮主", "城主", "庄主", "族长", "村长",
+        "大汉", "壮汉", "汉子", "夫人", "妈妈", "母亲", "婶婶", "姨妈", "嫂子", "老板娘", "皇后", "贵妃",
+        "娘娘", "王妃", "师娘", "女帝", "女王", "老师", "教授", "院长", "老板", "经理", "主任", "总管", "管家",
+        "师父", "大师", "方丈", "道长", "真人", "县令", "知府", "丞相", "宰相", "大夫", "郎中",
+        "叔", "伯", "爸", "父", "爹", "舅", "妈", "母", "婶", "姨", "嫂"
+    ]
+    private static let childPresetMarkers = ["小女孩", "萝莉", "童声", "小孩", "幼童"]
+    private static let elderPresetMarkers = ["老人", "苍老", "老翁", "老妪"]
+    private static let narratorPresetMarkers = ["旁白", "解说", "播音", "纪录片", "央视", "历史故事", "新闻", "董卿", "康辉", "撒贝宁"]
+    private static let maturePresetMarkers = ["大叔", "沉稳", "浑厚", "江湖", "知性", "干练", "女老师", "高冷御姐", "慵懒迷人御姐", "陈建斌", "刘德华", "林志玲", "何炅"]
+    /// 辨识度极强的搞笑/特色名人音色：手动可选，自动分配时适当降权以免古风/正剧角色出戏。
+    static let distinctiveComedyPresets = ["郭德纲", "沈腾", "雷军", "周星驰"]
+
+    public static func inferForRole(name: String) -> SpeechVoicePersona {
+        if childRoleMarkers.contains(where: name.contains) { return .child }
+        if elderRoleMarkers.contains(where: name.contains) { return .elder }
+        if matureRoleMarkers.contains(where: name.contains) { return .mature }
+        return .young
+    }
+
+    public static func inferForPreset(name: String) -> SpeechVoicePersona {
+        if childPresetMarkers.contains(where: name.contains) { return .child }
+        if elderPresetMarkers.contains(where: name.contains) { return .elder }
+        if narratorPresetMarkers.contains(where: name.contains) { return .narratorLike }
+        if maturePresetMarkers.contains(where: name.contains) { return .mature }
+        return .young
+    }
+
+    /// 角色画像与候选音色画像的匹配惩罚分（越小越契合）。
+    public func mismatchPenalty(with preset: MultiVoicePreset, roleGender: SpeechGender) -> Int {
+        let presetPersona = Self.inferForPreset(name: preset.name)
+        var penalty: Int
+        if roleGender == .unknown {
+            // 性别未知的角色避免分到童声、老人或播音腔。
+            switch presetPersona {
+            case .young, .mature: penalty = 0
+            case .narratorLike: penalty = 12
+            case .child, .elder: penalty = 25
+            }
+        } else {
+            switch (self, presetPersona) {
+            case (.child, .child), (.elder, .elder), (.mature, .mature), (.young, .young):
+                penalty = 0
+            case (.child, .young):
+                penalty = 6
+            case (.child, .mature), (.child, .narratorLike), (.child, .elder):
+                penalty = 24
+            case (.elder, .mature):
+                penalty = 5
+            case (.elder, .narratorLike):
+                penalty = 10
+            case (.elder, .young), (.elder, .child):
+                penalty = 24
+            case (.mature, .young):
+                penalty = 4
+            case (.mature, .elder), (.mature, .narratorLike):
+                penalty = 8
+            case (.mature, .child):
+                penalty = 24
+            case (.young, .mature):
+                penalty = 5
+            case (.young, .narratorLike):
+                penalty = 16
+            case (.young, .child), (.young, .elder):
+                penalty = 24
+            case (.narratorLike, .narratorLike):
+                penalty = 0
+            case (.narratorLike, _):
+                penalty = 6
+            }
+        }
+        if Self.distinctiveComedyPresets.contains(where: preset.name.contains) {
+            penalty += 8
+        }
+        return penalty
     }
 }
 
@@ -1099,60 +1213,119 @@ public struct MultiVoiceBookCast: Codable, Hashable, Sendable {
     public var genderVotes: [String: GenderVotes] { roles.compactMapValues { $0.genderVotes.isEmpty ? nil : $0.genderVotes } }
 
     /// 识别出的性别和已记的不一样时更新角色（手动改过的不动），并按新性别重新挑音色。
-    public mutating func updateGender(_ name: String, to gender: SpeechGender, votes: GenderVotes?, settings: MultiVoiceSettings) {
+    public mutating func updateGender(
+        _ name: String,
+        to gender: SpeechGender,
+        votes: GenderVotes?,
+        settings: MultiVoiceSettings,
+        avoiding activeVoices: Set<String> = []
+    ) {
         guard var role = roles[name] else { return }
         if let votes { role.genderVotes = votes }
         if !role.isUserAssigned, gender != .unknown, role.gender != gender {
             role.gender = gender
-            role.voice = pickVoice(gender: gender, settings: settings, excluding: name)
+            role.voice = pickVoice(gender: gender, settings: settings, excluding: name, avoiding: activeVoices)
         }
         roles[name] = role
     }
 
-    /// 给片段挑音色；新角色从同性别音色池里挑用得最少的一个，并记进角色表。
-    public mutating func voice(for segment: VoicedSpeechSegment, settings: MultiVoiceSettings) -> String {
+    /// 给片段挑音色；新角色按性别、年龄/气质画像，优先避开同章已用音色与旁白音色，尽量不重复。
+    public mutating func voice(
+        for segment: VoicedSpeechSegment,
+        settings: MultiVoiceSettings,
+        avoiding activeVoices: Set<String> = []
+    ) -> String {
         guard segment.isDialogue else { return settings.narratorVoice }
         guard let speaker = segment.speaker else {
             let fallback = settings.unknownDialogueVoice.isEmpty ? settings.narratorVoice : settings.unknownDialogueVoice
-            // 认不出是谁、但知道性别（「她说」「一个女子的声音」）：未识别音色性别不匹配时，优先挑同性别音色。
+            // 认不出是谁、但知道性别（「她说」「一个女子的声音」）：未识别音色性别不匹配时，优先挑同性别且不撞当前说话人的自然音色。
             guard segment.gender != .unknown else { return fallback }
             let fallbackGender = settings.presets.first(where: { $0.voice == fallback })?.gender
             guard fallbackGender != segment.gender else { return fallback }
-            return pickVoice(gender: segment.gender, settings: settings, excluding: "")
+            return pickVoice(
+                gender: segment.gender,
+                settings: settings,
+                excluding: "",
+                avoiding: activeVoices,
+                seedSalt: segment.text
+            )
         }
         if var role = roles[speaker] {
             role.lineCount += 1
-            if !role.isUserAssigned, role.gender == .unknown, segment.gender != .unknown {
-                role.gender = segment.gender
-                role.voice = pickVoice(gender: segment.gender, settings: settings, excluding: speaker)
+            if !role.isUserAssigned {
+                if role.gender == .unknown, segment.gender != .unknown {
+                    role.gender = segment.gender
+                    role.voice = pickVoice(gender: segment.gender, settings: settings, excluding: speaker, avoiding: activeVoices)
+                } else if needsReassignment(role: role, settings: settings) {
+                    let effectiveGender = role.gender != .unknown ? role.gender : segment.gender
+                    role.gender = effectiveGender
+                    role.voice = pickVoice(gender: effectiveGender, settings: settings, excluding: speaker, avoiding: activeVoices)
+                }
             }
             roles[speaker] = role
             return role.voice
         }
-        let voice = pickVoice(gender: segment.gender, settings: settings, excluding: speaker)
+        let voice = pickVoice(gender: segment.gender, settings: settings, excluding: speaker, avoiding: activeVoices)
         roles[speaker] = .init(gender: segment.gender, voice: voice, lineCount: 1)
         return voice
     }
 
-    private func pickVoice(gender: SpeechGender, settings: MultiVoiceSettings, excluding speaker: String) -> String {
+    /// 自动分配的音色如果已被删出音色库、与旁白撞音、或与角色性别相反，则自动修复重选。
+    private func needsReassignment(role: Role, settings: MultiVoiceSettings) -> Bool {
+        guard !settings.presets.isEmpty else { return false }
+        let preset = settings.presets.first { $0.voice == role.voice }
+        guard let preset else { return true }
+        if role.gender != .unknown, preset.gender == role.gender.opposite {
+            return settings.presets.contains { $0.gender == role.gender }
+        }
+        if !settings.narratorVoice.isEmpty, role.voice == settings.narratorVoice {
+            return settings.presets.contains {
+                (role.gender == .unknown || $0.gender == role.gender) && $0.voice != settings.narratorVoice
+            }
+        }
+        return false
+    }
+
+    private func pickVoice(
+        gender: SpeechGender,
+        settings: MultiVoiceSettings,
+        excluding speaker: String,
+        avoiding activeVoices: Set<String> = [],
+        seedSalt: String = ""
+    ) -> String {
         let reserved: Set<String> = [settings.narratorVoice, settings.unknownDialogueVoice]
-        var pool = settings.presets.filter { gender == .unknown || $0.gender == gender }.map(\.voice)
-        let unreserved = pool.filter { !reserved.contains($0) }
+        var pool = settings.presets.filter { gender == .unknown || $0.gender == gender }
+        let unreserved = pool.filter { !reserved.contains($0.voice) }
         if !unreserved.isEmpty { pool = unreserved }
         guard !pool.isEmpty else {
             return settings.unknownDialogueVoice.isEmpty ? settings.narratorVoice : settings.unknownDialogueVoice
         }
-        var usage = Dictionary(uniqueKeysWithValues: pool.map { ($0, 0) })
+        var usage = Dictionary(uniqueKeysWithValues: pool.map { ($0.voice, 0) })
         for (name, role) in roles where name != speaker {
             if usage[role.voice] != nil { usage[role.voice]! += 1 }
         }
-        // 用量相同时按名字做稳定散列，避免每次都落到池子第一个。
-        let seed = Self.stableHash(speaker)
-        return pool.enumerated().min { lhs, rhs in
-            let left = usage[lhs.element]!, right = usage[rhs.element]!
-            if left != right { return left < right }
-            return (lhs.offset + seed) % pool.count < (rhs.offset + seed) % pool.count
-        }!.element
+        let persona = speaker.isEmpty ? SpeechVoicePersona.young : SpeechVoicePersona.inferForRole(name: speaker)
+        let hashBasis = speaker.isEmpty ? seedSalt : speaker
+        return pool.min { lhs, rhs in
+            let leftActive = activeVoices.contains(lhs.voice) ? 1 : 0
+            let rightActive = activeVoices.contains(rhs.voice) ? 1 : 0
+            if leftActive != rightActive { return leftActive < rightActive }
+
+            let leftUsage = usage[lhs.voice] ?? 0
+            let rightUsage = usage[rhs.voice] ?? 0
+            let leftMismatch = persona.mismatchPenalty(with: lhs, roleGender: gender)
+            let rightMismatch = persona.mismatchPenalty(with: rhs, roleGender: gender)
+
+            // 综合评分：先尽量不撞同章音色（上面已强隔离），再兼顾气质契合度与全书均衡度。
+            let leftScore = leftUsage * 10 + leftMismatch
+            let rightScore = rightUsage * 10 + rightMismatch
+            if leftScore != rightScore { return leftScore < rightScore }
+            if leftUsage != rightUsage { return leftUsage < rightUsage }
+            if leftMismatch != rightMismatch { return leftMismatch < rightMismatch }
+
+            // 得分相同时按「角色名 + 音色 ID」稳定散列，既跨次一致又不受音色库顺序影响。
+            return Self.stableHash("\(hashBasis)#\(lhs.voice)") < Self.stableHash("\(hashBasis)#\(rhs.voice)")
+        }!.voice
     }
 
     static func stableHash(_ value: String) -> Int {
@@ -1237,17 +1410,43 @@ public enum MultiVoicePlanner {
         // 识别过程中性别证据可能补全或纠正了性别，同步回角色表（用户手动改过的不动）；大模型给的性别优先。
         var genders = attributor.knownGenders
         genders.merge(modelGenders) { _, model in model }
-        for (name, gender) in genders where cast.roles[name] != nil {
-            cast.updateGender(name, to: gender, votes: attributor.genderVotes[name], settings: settings)
+        // 统计本章已定音色的其他角色，避免同章对话的角色撞音。
+        let chapterSpeakers = Set(segments.compactMap(\.speaker))
+        var activeVoicesBySpeaker: [String: String] = [:]
+        for name in chapterSpeakers {
+            if let role = cast.roles[name], !role.voice.isEmpty {
+                activeVoicesBySpeaker[name] = role.voice
+            }
         }
+        for (name, gender) in genders where cast.roles[name] != nil {
+            let otherActive = Set(activeVoicesBySpeaker.filter { $0.key != name }.values)
+            cast.updateGender(name, to: gender, votes: attributor.genderVotes[name], settings: settings, avoiding: otherActive)
+            if let updated = cast.roles[name]?.voice, chapterSpeakers.contains(name) {
+                activeVoicesBySpeaker[name] = updated
+            }
+        }
+        var lastDialogueVoice: String?
         let items = segments.map { segment in
             var segment = segment
             if let speaker = segment.speaker, let resolved = genders[speaker], resolved != .unknown {
                 segment.gender = resolved
             }
+            let avoiding: Set<String>
+            if let speaker = segment.speaker {
+                avoiding = Set(activeVoicesBySpeaker.filter { $0.key != speaker }.values)
+            } else {
+                avoiding = lastDialogueVoice.map { [$0] } ?? []
+            }
+            let chosen = cast.voice(for: segment, settings: settings, avoiding: avoiding)
+            if let speaker = segment.speaker {
+                activeVoicesBySpeaker[speaker] = chosen
+            }
+            if segment.isDialogue {
+                lastDialogueVoice = chosen
+            }
             return Item(
                 text: segment.text,
-                voice: cast.voice(for: segment, settings: settings),
+                voice: chosen,
                 paragraphIndex: segment.paragraphIndex,
                 speaker: segment.speaker,
                 utf16RangeInParagraph: segment.utf16RangeInParagraph
@@ -1360,5 +1559,62 @@ public enum SpeechPageFollower {
             return next
         }
         return pageRanges.count - 1
+    }
+}
+
+/// 从指定正文 UTF-16 偏移（例如翻到的第 2 页首字）切出待朗读段落：
+/// 若偏移落在某段中间，则从该偏移开始切片，避免起播时把画面倒翻回上一页。
+public enum SpeechTextSlicer {
+    public struct Entry: Equatable, Sendable {
+        public var text: String
+        public var utf16Offset: Int
+        public var paragraphIndex: Int
+
+        public init(text: String, utf16Offset: Int, paragraphIndex: Int) {
+            self.text = text
+            self.utf16Offset = utf16Offset
+            self.paragraphIndex = paragraphIndex
+        }
+    }
+
+    public static func slice(
+        paragraphs: [(id: Int, text: String)],
+        fromUTF16Position position: Int
+    ) -> [Entry] {
+        guard !paragraphs.isEmpty else { return [] }
+        let target = max(position, 0)
+        let start = paragraphs.lastIndex(where: { $0.id <= target }) ?? 0
+        var result: [Entry] = []
+        result.reserveCapacity(paragraphs.count - start)
+        for index in start..<paragraphs.count {
+            let paragraph = paragraphs[index]
+            let rawText: String
+            let baseOffset: Int
+            if index == start, target > paragraph.id {
+                let relative = target - paragraph.id
+                let utf16 = paragraph.text.utf16
+                if relative < utf16.count {
+                    let utf16Index = utf16.index(utf16.startIndex, offsetBy: relative)
+                    // 对齐到合法的 Character 边界，避免切在 emoji/代理对中间。
+                    let safeIndex = utf16Index.samePosition(in: paragraph.text)
+                        ?? paragraph.text.index(after: paragraph.text.index(before: utf16Index))
+                    let actualRelative = utf16.distance(from: utf16.startIndex, to: safeIndex.samePosition(in: utf16) ?? utf16Index)
+                    rawText = String(paragraph.text[safeIndex...])
+                    baseOffset = paragraph.id + actualRelative
+                } else {
+                    continue
+                }
+            } else {
+                rawText = paragraph.text
+                baseOffset = paragraph.id
+            }
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.unicodeScalars.contains(where: { CharacterSet.alphanumerics.contains($0) }) else {
+                continue
+            }
+            let leadTrim = rawText.prefix { $0.isWhitespace || $0.isNewline }.utf16.count
+            result.append(.init(text: trimmed, utf16Offset: baseOffset + leadTrim, paragraphIndex: index))
+        }
+        return result
     }
 }

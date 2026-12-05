@@ -42,6 +42,7 @@ struct ReaderView: View {
     @State private var fontError: String?
     @State private var downloadingFontID: String?
     @State private var readerJumpPosition: Int?
+    @State private var readerJumpID = 0
     @State private var contentSearchQuery = ""
     @State private var readerPosition = 0
     @State private var readerPageRanges: [NSRange] = []
@@ -55,6 +56,7 @@ struct ReaderView: View {
     @State private var httpTTSEngines: [HttpTTS] = []
     @State private var resumesSpeechAfterChapterLoad = false
     @State private var speechTimerTask: Task<Void, Never>?
+    @State private var speechNavigationTask: Task<Void, Never>?
     @State private var progressSaveTask: Task<Void, Never>?
     @State private var progressSaveGeneration = 0
     @State private var speechStartGeneration = 0
@@ -209,6 +211,8 @@ struct ReaderView: View {
             speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
             speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
             speech.onRemoteStop = {
+                speechNavigationTask?.cancel()
+                speechNavigationTask = nil
                 speechTimerTask?.cancel()
                 speechTimerRemaining = 0
                 resumesSpeechAfterChapterLoad = false
@@ -238,7 +242,7 @@ struct ReaderView: View {
         .onDisappear {
             isAutoReading = false
             UIApplication.shared.isIdleTimerDisabled = false
-            if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
+            stopSpeechIfNeeded()
             saveProgress(immediate: true)
             ReaderScreenOrientation.restoreApplicationDefault()
             activity.cancelReading(book)
@@ -246,8 +250,11 @@ struct ReaderView: View {
             if !followsSystemBrightness {
                 UIScreen.main.brightness = CGFloat(brightnessBeforeReading)
             }
+            speechNavigationTask?.cancel()
+            speechNavigationTask = nil
             speechTimerTask?.cancel()
             speechTimerRemaining = 0
+            resumesSpeechAfterChapterLoad = false
             speech.onNextChapter = nil
             speech.onPreviousChapter = nil
             speech.onRemoteStop = nil
@@ -330,9 +337,14 @@ struct ReaderView: View {
             if let chapter = model.currentChapter {
                 await library.updateProgress(for: book, chapter: chapter, position: readerPosition)
             }
-            if resumesSpeechAfterChapterLoad, !model.content.isEmpty {
+            if resumesSpeechAfterChapterLoad {
                 resumesSpeechAfterChapterLoad = false
-                startConfiguredSpeech()
+                if !model.content.isEmpty {
+                    let startsAtChapterEnd = pageAnimation != 3
+                        && model.requestedPosition >= max(model.content.utf16.count - 1, 0)
+                        && model.content.utf16.count > 1
+                    scheduleSpeechStartAfterChapterLoad(startsAtLastPage: startsAtChapterEnd)
+                }
             }
         }
         .task(id: "\(model.chapterLoadGeneration):\(pageAnimation == 3):\(model.hasLoadedCurrentChapter):\(model.scrollRevision)") {
@@ -374,11 +386,10 @@ struct ReaderView: View {
             }
         }
         .onChange(of: speech.currentSegmentIndex) { index in
-            guard model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+            guard speech.isSpeaking, model.paragraphs.indices.contains(index), !readAloudByPage else { return }
             // 分页模式下由 currentCharacterPosition 精确驱动翻页；滚动模式或尚未计算页范围时按段落跳转。
             guard pageAnimation == 3 || readerPageRanges.isEmpty || speech.currentCharacterPosition == nil else { return }
-            readerJumpPosition = nil
-            DispatchQueue.main.async { readerJumpPosition = model.paragraphs[index].id }
+            jumpReader(to: model.paragraphs[index].id)
         }
         .onChange(of: speech.currentCharacterPosition) { position in
             guard let position, speech.isSpeaking, !readAloudByPage, pageAnimation != 3,
@@ -387,9 +398,7 @@ struct ReaderView: View {
             guard targetPage != lastSpeechTrackedPage else { return }
             lastSpeechTrackedPage = targetPage
             guard targetPage != currentPage - 1 else { return }
-            let targetPosition = readerPageRanges[targetPage].location
-            readerJumpPosition = nil
-            DispatchQueue.main.async { readerJumpPosition = targetPosition }
+            jumpReader(to: readerPageRanges[targetPage].location)
         }
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
@@ -565,6 +574,9 @@ struct ReaderView: View {
                     let resolved = min(max(position, 0), model.content.utf16.count)
                     if readerPosition != resolved { readerPosition = resolved }
                 },
+                onUserScrolled: { chapterIndex, position in
+                    handleUserScrollSettled(chapterIndex: chapterIndex, position: position)
+                },
                 onRetainChapters: { model.retainContinuousChapters($0) }
             )
         } else {
@@ -610,6 +622,7 @@ struct ReaderView: View {
             foregroundColor: resolvedStyle.foreground,
             requestedPosition: pageAnimation == 3 ? readerPosition : model.requestedPosition,
             jumpPosition: readerJumpPosition,
+            jumpID: readerJumpID,
             renderRevision: readerRenderRevision,
             readerPosition: $readerPosition,
             pageRanges: $readerPageRanges,
@@ -625,6 +638,10 @@ struct ReaderView: View {
                     return
                 }
                 if model.canGoNext {
+                    let shouldResumeSpeech = speech.isSpeaking || resumesSpeechAfterChapterLoad
+                    if shouldResumeSpeech || speech.isPaused {
+                        prepareSpeechForChapterSwitch(resumeAfterLoad: shouldResumeSpeech)
+                    }
                     showsReaderMenu = false
                     readerPosition = boundaryPosition
                     saveProgress(immediate: true)
@@ -644,6 +661,10 @@ struct ReaderView: View {
                     return
                 }
                 guard model.canGoPrevious else { return }
+                let shouldResumeSpeech = speech.isSpeaking || resumesSpeechAfterChapterLoad
+                if shouldResumeSpeech || speech.isPaused {
+                    prepareSpeechForChapterSwitch(resumeAfterLoad: shouldResumeSpeech)
+                }
                 showsReaderMenu = false
                 readerPosition = boundaryPosition
                 saveProgress(immediate: true)
@@ -667,6 +688,9 @@ struct ReaderView: View {
             onDeferredRender: { readerRenderRevision &+= 1 },
             onCancelNextLoading: { isWaitingForNextChapter = false },
             onPageChanged: pageDidChange,
+            onUserTurnedPage: { newPosition in
+                handleUserTurnedPage(to: newPosition)
+            },
             onTapAction: handleTapAction
         )
     }
@@ -938,7 +962,8 @@ struct ReaderView: View {
                     .accessibilityIdentifier("reader.changeSource")
                     .accessibilityValue(book.originName)
                 }
-                readerChromeAction(speech.isSpeaking ? "stop" : "headphones", speech.isSpeaking ? "停止" : "朗读", isActive: speech.isSpeaking) { toggleSpeech() }
+                let isSpeechActive = speech.isSpeaking || resumesSpeechAfterChapterLoad || speechNavigationTask != nil
+                readerChromeAction(isSpeechActive ? "stop" : "headphones", isSpeechActive ? "停止" : "朗读", isActive: isSpeechActive) { toggleSpeech() }
                 readerChromeAction("textformat.size", "外观") {
                     showsReaderMenu = false
                     showsStyleControls = true
@@ -1052,7 +1077,10 @@ struct ReaderView: View {
     }
 
     private func moveChapter(_ direction: Int) {
-        stopSpeechIfNeeded()
+        let shouldResumeSpeech = speech.isSpeaking || resumesSpeechAfterChapterLoad
+        if shouldResumeSpeech || speech.isPaused {
+            prepareSpeechForChapterSwitch(resumeAfterLoad: shouldResumeSpeech)
+        }
         showsReaderMenu = false
         saveProgress(immediate: true)
         readerJumpPosition = nil
@@ -1874,7 +1902,10 @@ struct ReaderView: View {
                                 let isCurrent = chapter.id == model.currentChapter?.id
                                 Button {
                                     guard let index = model.chapters.firstIndex(where: { $0.id == chapter.id }) else { return }
-                                    stopSpeechIfNeeded()
+                                    let shouldResumeSpeech = speech.isSpeaking || resumesSpeechAfterChapterLoad
+                                    if shouldResumeSpeech || speech.isPaused {
+                                        prepareSpeechForChapterSwitch(resumeAfterLoad: shouldResumeSpeech)
+                                    }
                                     saveProgress(immediate: true)
                                     readerJumpPosition = nil
                                     model.select(index: index)
@@ -2006,8 +2037,7 @@ struct ReaderView: View {
                     List(contentSearchResults) { paragraph in
                         Button {
                             readerPosition = paragraph.id
-                            readerJumpPosition = nil
-                            DispatchQueue.main.async { readerJumpPosition = paragraph.id }
+                            jumpReader(to: paragraph.id)
                             showsContentSearch = false
                         } label: {
                             Text(paragraph.text)
@@ -2105,7 +2135,10 @@ struct ReaderView: View {
 
     private func jump(to bookmark: Bookmark) {
         guard let index = bookmark.resolvedChapterIndex(in: model.chapters) else { return }
-        stopSpeechIfNeeded()
+        let shouldResumeSpeech = speech.isSpeaking || resumesSpeechAfterChapterLoad
+        if shouldResumeSpeech || speech.isPaused {
+            prepareSpeechForChapterSwitch(resumeAfterLoad: shouldResumeSpeech)
+        }
         saveProgress(immediate: true)
         model.select(index: index, position: bookmark.chapterPosition)
         readerPosition = bookmark.chapterPosition
@@ -2128,16 +2161,115 @@ struct ReaderView: View {
     }
 
 
+    private func jumpReader(to position: Int) {
+        readerJumpID &+= 1
+        readerJumpPosition = position
+    }
+
     private func stopSpeechIfNeeded() {
         speechStartGeneration &+= 1
-        if speech.isSpeaking || speech.isPaused { speech.toggle(text: "") }
+        speechNavigationTask?.cancel()
+        speechNavigationTask = nil
+        resumesSpeechAfterChapterLoad = false
+        if speech.isSpeaking || speech.isPaused { speech.stop() }
+    }
+
+    /// 切章时立刻停掉旧章节朗读（不释放音频会话），若原本在播则标记新章加载完成后自动续播。
+    private func prepareSpeechForChapterSwitch(resumeAfterLoad: Bool) {
+        speechStartGeneration &+= 1
+        speechNavigationTask?.cancel()
+        speechNavigationTask = nil
+        lastSpeechTrackedPage = nil
+        resumesSpeechAfterChapterLoad = resumeAfterLoad
+        if speech.isSpeaking || speech.isPaused {
+            if resumeAfterLoad {
+                speech.stopForTransition()
+            } else {
+                speech.stop()
+            }
+        }
+    }
+
+    /// 朗读中用户手动翻页：停掉旧页音频并防抖从新页起播，避免连翻多页时反复请求或被旧进度拉回。
+    private func handleUserTurnedPage(to position: Int) {
+        guard speech.isSpeaking || speech.isPaused || speechNavigationTask != nil else { return }
+        let shouldResume = speech.isSpeaking || speechNavigationTask != nil
+        readerPosition = position
+        if !readerPageRanges.isEmpty {
+            lastSpeechTrackedPage = SpeechPageFollower.pageIndex(forUTF16Position: position, in: readerPageRanges)
+        } else {
+            lastSpeechTrackedPage = nil
+        }
+        speechStartGeneration &+= 1
+        speechNavigationTask?.cancel()
+        speechNavigationTask = nil
+        guard shouldResume else {
+            speech.stop()
+            return
+        }
+        speech.stopForTransition()
+        let generation = speechStartGeneration
+        let targetChapter = model.currentIndex
+        speechNavigationTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, generation == speechStartGeneration,
+                  model.currentIndex == targetChapter else { return }
+            speechNavigationTask = nil
+            startConfiguredSpeech(from: position)
+        }
+    }
+
+    /// 滚动模式下用户手动拖到新位置或新章节：同步朗读到当前停留位置。
+    private func handleUserScrollSettled(chapterIndex: Int, position: Int) {
+        guard pageAnimation == 3, speech.isSpeaking || speech.isPaused || speechNavigationTask != nil else { return }
+        let shouldResume = speech.isSpeaking || speechNavigationTask != nil
+        if chapterIndex != model.currentIndex {
+            model.updateContinuousPosition(chapter: chapterIndex)
+        }
+        let resolved = min(max(position, 0), model.content.utf16.count)
+        readerPosition = resolved
+        speechStartGeneration &+= 1
+        speechNavigationTask?.cancel()
+        speechNavigationTask = nil
+        guard shouldResume else {
+            speech.stop()
+            return
+        }
+        speech.stopForTransition()
+        let generation = speechStartGeneration
+        speechNavigationTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled, generation == speechStartGeneration else { return }
+            speechNavigationTask = nil
+            startConfiguredSpeech(from: resolved)
+        }
+    }
+
+    /// 新章加载后启动朗读；分页模式等排版算出页范围后再定位起始页（尤其是从下一章倒翻回上一章末页时）。
+    private func scheduleSpeechStartAfterChapterLoad(startsAtLastPage: Bool, attempt: Int = 0) {
+        let generation = speechStartGeneration
+        if pageAnimation != 3, readerPageRanges.isEmpty, attempt < 8 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard generation == speechStartGeneration, !model.content.isEmpty else { return }
+                scheduleSpeechStartAfterChapterLoad(startsAtLastPage: startsAtLastPage, attempt: attempt + 1)
+            }
+            return
+        }
+        if startsAtLastPage, let lastPage = readerPageRanges.last {
+            readerPosition = lastPage.location
+            startConfiguredSpeech(from: lastPage.location)
+        } else {
+            startConfiguredSpeech(from: readerPosition)
+        }
     }
 
     private func restartSpeechAfterReaderLayoutChange() {
         readerPageRanges = []
         guard speech.isSpeaking || speech.isPaused else { return }
         speechStartGeneration &+= 1
-        speech.stop()
+        speechNavigationTask?.cancel()
+        speechNavigationTask = nil
+        speech.stopForTransition()
         configureSpeech()
         startConfiguredSpeech()
     }
@@ -2145,8 +2277,11 @@ struct ReaderView: View {
     private func toggleSpeech() {
         isAutoReading = false
         configureSpeech()
-        if speech.isSpeaking || speech.isPaused {
+        if speech.isSpeaking || speech.isPaused || resumesSpeechAfterChapterLoad || speechNavigationTask != nil {
             speechStartGeneration &+= 1
+            speechNavigationTask?.cancel()
+            speechNavigationTask = nil
+            resumesSpeechAfterChapterLoad = false
             speech.stop()
             speechTimerTask?.cancel()
             speechTimerRemaining = 0
@@ -2156,10 +2291,13 @@ struct ReaderView: View {
         startConfiguredSpeech()
     }
 
-    private func startConfiguredSpeech() {
-        // 每次开始（含自动翻到下一章、锁屏切章）都刷新书名/当前章节名，确保通知栏显示最新章节。
+    private func startConfiguredSpeech(from explicitPosition: Int? = nil) {
+        // 每次开始（含自动翻到下一章、手动翻页、锁屏切章）都刷新书名/当前章节名，确保通知栏显示最新章节。
         configureSpeech()
-        lastSpeechTrackedPage = nil
+        let startPosition = explicitPosition ?? readerPosition
+        lastSpeechTrackedPage = pageAnimation != 3 && !readerPageRanges.isEmpty
+            ? SpeechPageFollower.pageIndex(forUTF16Position: startPosition, in: readerPageRanges)
+            : nil
         if readAloudByPage {
             guard !readerPageRanges.isEmpty else {
                 guard !model.content.isEmpty else { return }
@@ -2169,36 +2307,38 @@ struct ReaderView: View {
                           readAloudByPage,
                           !speech.isSpeaking,
                           !speech.isPaused else { return }
-                    startConfiguredSpeech()
+                    startConfiguredSpeech(from: explicitPosition)
                 }
                 return
             }
-            let pageIndex = readerPageRanges.firstIndex { readerPosition < NSMaxRange($0) }
+            let pageIndex = readerPageRanges.firstIndex { startPosition < NSMaxRange($0) }
                 ?? max(readerPageRanges.count - 1, 0)
             speechPageIndex = pageIndex
-            speakPage(at: pageIndex, from: readerPosition)
+            speakPage(at: pageIndex, from: startPosition)
             return
         }
-        let start = model.paragraphs.lastIndex(where: { $0.id <= readerPosition }) ?? 0
-        let spokenParagraphs: [(text: String, utf16Offset: Int)] = model.paragraphs.indices.contains(start)
-            ? model.paragraphs[start...].compactMap { paragraph in
-                let trimmed = paragraph.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { return nil }
-                let leadTrim = paragraph.text.prefix { $0.isWhitespace || $0.isNewline }.utf16.count
-                return (trimmed, paragraph.id + leadTrim)
+        let entries = SpeechTextSlicer.slice(
+            paragraphs: model.paragraphs.map { ($0.id, $0.text) },
+            fromUTF16Position: startPosition
+        )
+        guard !entries.isEmpty else {
+            if model.canGoNext, startPosition > 0 {
+                continueSpeechToNextChapter()
             }
-            : []
-        let text = spokenParagraphs.isEmpty
-            ? model.content
-            : spokenParagraphs.map(\.text).joined(separator: "\n")
-        let offsets = spokenParagraphs.map(\.utf16Offset)
+            return
+        }
+        let text = entries.map(\.text).joined(separator: "\n")
+        let offsets = entries.map(\.utf16Offset)
+        let indices = entries.map(\.paragraphIndex)
+        let start = indices.first ?? 0
         if let engine = selectedHTTPEngine {
             speech.speakHTTP(
                 engine: engine,
                 text: text,
                 continuesAcrossChapters: true,
                 segmentIndexOffset: start,
-                paragraphUTF16Offsets: offsets
+                paragraphUTF16Offsets: offsets,
+                paragraphIndices: indices
             )
             prefetchNextChapterSpeech(engine: engine)
         } else {
@@ -2206,7 +2346,8 @@ struct ReaderView: View {
                 text,
                 continuesAcrossChapters: true,
                 segmentIndexOffset: start,
-                paragraphUTF16Offsets: offsets
+                paragraphUTF16Offsets: offsets,
+                paragraphIndices: indices
             )
         }
     }
@@ -2249,7 +2390,7 @@ struct ReaderView: View {
         speechPageIndex += 1
         let nextPosition = readerPageRanges[speechPageIndex].location
         readerPosition = nextPosition
-        readerJumpPosition = nextPosition
+        jumpReader(to: nextPosition)
         speakPage(at: speechPageIndex)
     }
 
@@ -2264,10 +2405,14 @@ struct ReaderView: View {
 
     private func continueSpeechToNextChapter() {
         guard model.canGoNext else {
+            speech.stop()
             speechTimerTask?.cancel()
             speechTimerRemaining = 0
             return
         }
+        speechStartGeneration &+= 1
+        speechNavigationTask?.cancel()
+        speechNavigationTask = nil
         saveProgress(immediate: true)
         resumesSpeechAfterChapterLoad = true
         readerJumpPosition = nil
@@ -2278,9 +2423,8 @@ struct ReaderView: View {
     private func moveSpeechToChapter(direction: Int) {
         let canMove = direction < 0 ? model.canGoPrevious : model.canGoNext
         guard canMove else { return }
-        speech.stop()
+        prepareSpeechForChapterSwitch(resumeAfterLoad: true)
         saveProgress(immediate: true)
-        resumesSpeechAfterChapterLoad = true
         readerJumpPosition = nil
         if direction < 0 { model.goPrevious() } else { model.goNext() }
         readerPosition = model.requestedPosition

@@ -10,6 +10,7 @@ struct ReaderScrollView: UIViewRepresentable {
     let loadingBehind: Bool
     let onNeedChapters: (Int) -> Void
     let onPositionChanged: (Int, Int) -> Void
+    var onUserScrolled: ((Int, Int) -> Void)? = nil
     let onRetainChapters: (Set<Int>) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -174,7 +175,7 @@ struct ReaderScrollView: UIViewRepresentable {
                 seek(chapter: chapter.chapter.id, position: config.requestedPosition, includeHeading: config.requestedPosition == 0)
             }
             if let position = config.jumpPosition {
-                let key = "\(parent.activeIndex):\(position)"
+                let key = "\(parent.activeIndex):\(config.jumpID):\(position)"
                 if jumpKey != key {
                     jumpKey = key
                     seek(chapter: parent.activeIndex, position: position, includeHeading: position == 0)
@@ -205,10 +206,23 @@ struct ReaderScrollView: UIViewRepresentable {
         }
 
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-            if !decelerate { scheduleReport() }
+            if !decelerate {
+                scheduleReport()
+                notifyUserScrollSettled()
+            }
         }
 
-        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { scheduleReport() }
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            scheduleReport()
+            notifyUserScrollSettled()
+        }
+
+        private func notifyUserScrollSettled() {
+            guard restored, let anchor = captureAnchor() else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onUserScrolled?(anchor.chapter, anchor.position)
+            }
+        }
 
         private func scheduleReport() {
             guard !reporting else { return }
