@@ -48,16 +48,338 @@ final class MultiVoicePreviewPlayer: ObservableObject {
     }
 }
 
+/// 持有试听播放器但不发布变更，避免点击试听时触发整个 Form 重绘。
+@MainActor
+private final class MultiVoicePreviewBox: ObservableObject {
+    let player = MultiVoicePreviewPlayer()
+}
+
+private struct MultiVoicePreviewButton: View {
+    @ObservedObject var preview: MultiVoicePreviewPlayer
+    let engine: HttpTTS?
+    let engineSupportsVoice: Bool
+    let voice: String
+    let text: String
+
+    var body: some View {
+        if let engine, engineSupportsVoice {
+            Button {
+                preview.toggle(engine: engine, voice: voice, text: text)
+            } label: {
+                Image(systemName: preview.playingVoice == voice ? "stop.circle" : "play.circle")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(preview.playingVoice == voice ? "停止试听" : "试听音色")
+        }
+    }
+}
+
+private struct MultiVoicePreviewErrorSection: View {
+    @ObservedObject var preview: MultiVoicePreviewPlayer
+
+    var body: some View {
+        if let error = preview.errorMessage {
+            Section {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+}
+
+private struct VoicePickerTarget: Identifiable {
+    enum Kind {
+        case narrator
+        case unknownDialogue
+        case role(String)
+    }
+
+    let id: String
+    let kind: Kind
+    let title: String
+    let currentVoice: String
+    let emptyTitle: String
+    let preferredGender: SpeechGender
+}
+
+private struct MultiVoiceSelectorRow: View {
+    let title: String
+    let valueTitle: String
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                Text(valueTitle)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+    }
+}
+
+private struct MultiVoiceRoleRow: View {
+    let name: String
+    let role: MultiVoiceBookCast.Role
+    let voiceTitle: String
+    let engine: HttpTTS?
+    let engineSupportsVoice: Bool
+    let preview: MultiVoicePreviewPlayer
+    let genderBinding: Binding<SpeechGender>
+    let onPickVoice: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(name).font(.headline)
+                Text("\(role.lineCount) 句").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                MultiVoicePreviewButton(
+                    preview: preview,
+                    engine: engine,
+                    engineSupportsVoice: engineSupportsVoice,
+                    voice: role.voice,
+                    text: "我是\(name)。"
+                )
+            }
+            Picker("性别", selection: genderBinding) {
+                ForEach(SpeechGender.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            MultiVoiceSelectorRow(title: "音色", valueTitle: voiceTitle, onTap: onPickVoice)
+                .padding(.top, 2)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct MultiVoicePresetRow: View {
+    let preset: MultiVoicePreset
+    let engine: HttpTTS?
+    let engineSupportsVoice: Bool
+    let preview: MultiVoicePreviewPlayer
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(preset.name)
+                Text("\(preset.gender.title) · \(preset.voice)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            MultiVoicePreviewButton(
+                preview: preview,
+                engine: engine,
+                engineSupportsVoice: engineSupportsVoice,
+                voice: preset.voice,
+                text: "从前，森林里住着一只爱读书的小浣熊。"
+            )
+        }
+    }
+}
+
+private struct MultiVoicePickerSheet: View {
+    private enum GenderFilter: Int, CaseIterable, Identifiable {
+        case all
+        case male
+        case female
+
+        var id: Int { rawValue }
+        var title: String {
+            switch self {
+            case .all: "全部"
+            case .male: "男声"
+            case .female: "女声"
+            }
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    let title: String
+    let emptyTitle: String
+    let selectedVoice: String
+    let preferredGender: SpeechGender
+    let presets: [MultiVoicePreset]
+    let engine: HttpTTS?
+    let engineSupportsVoice: Bool
+    let onSelect: (String) -> Void
+
+    @State private var genderFilter: GenderFilter = .all
+    @State private var searchText = ""
+    @StateObject private var previewBox = MultiVoicePreviewBox()
+
+    private var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var filteredPresets: [MultiVoicePreset] {
+        presets.filter { preset in
+            switch genderFilter {
+            case .all: break
+            case .male: if preset.gender != .male { return false }
+            case .female: if preset.gender != .female { return false }
+            }
+            if trimmedQuery.isEmpty { return true }
+            return preset.name.localizedCaseInsensitiveContains(trimmedQuery)
+                || preset.voice.localizedCaseInsensitiveContains(trimmedQuery)
+        }
+    }
+
+    private var groupedSections: [(title: String, items: [MultiVoicePreset])] {
+        let items = filteredPresets
+        guard genderFilter == .all else {
+            return items.isEmpty ? [] : [(genderFilter.title, items)]
+        }
+        let male = items.filter { $0.gender == .male }
+        let female = items.filter { $0.gender == .female }
+        let other = items.filter { $0.gender == .unknown }
+        var sections: [(String, [MultiVoicePreset])] = []
+        if preferredGender == .female {
+            if !female.isEmpty { sections.append(("女声（\(female.count)）", female)) }
+            if !male.isEmpty { sections.append(("男声（\(male.count)）", male)) }
+        } else {
+            if !male.isEmpty { sections.append(("男声（\(male.count)）", male)) }
+            if !female.isEmpty { sections.append(("女声（\(female.count)）", female)) }
+        }
+        if !other.isEmpty { sections.append(("其他（\(other.count)）", other)) }
+        return sections
+    }
+
+    private var isCustomSelectedVoice: Bool {
+        !selectedVoice.isEmpty && !presets.contains(where: { $0.voice == selectedVoice })
+    }
+
+    var body: some View {
+        ReadingNavigationStack {
+            List {
+                Section {
+                    Picker("筛选", selection: $genderFilter) {
+                        ForEach(GenderFilter.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                }
+
+                if trimmedQuery.isEmpty {
+                    Section {
+                        selectionRow(title: emptyTitle, subtitle: nil, voice: "", previewText: nil)
+                        if isCustomSelectedVoice {
+                            selectionRow(title: selectedVoice, subtitle: "当前自定义音色", voice: selectedVoice, previewText: "你好，我是当前角色。")
+                        }
+                    }
+                }
+
+                ForEach(groupedSections, id: \.title) { section in
+                    Section(section.title) {
+                        ForEach(section.items) { preset in
+                            selectionRow(
+                                title: preset.name,
+                                subtitle: nil,
+                                voice: preset.voice,
+                                previewText: "从前，森林里住着一只爱读书的小浣熊。"
+                            )
+                        }
+                    }
+                }
+
+                if groupedSections.isEmpty && !trimmedQuery.isEmpty {
+                    Section {
+                        Text("没有匹配的音色")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                MultiVoicePreviewErrorSection(preview: previewBox.player)
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $searchText, prompt: "搜索音色名称")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+            .onDisappear {
+                previewBox.player.stop()
+            }
+        }
+    }
+
+    private func selectionRow(title: String, subtitle: String?, voice: String, previewText: String?) -> some View {
+        let isSelected = selectedVoice == voice
+        return HStack(spacing: 12) {
+            Button {
+                previewBox.player.stop()
+                onSelect(voice)
+                dismiss()
+            } label: {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .foregroundStyle(.primary)
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+
+            if let previewText, !voice.isEmpty {
+                MultiVoicePreviewButton(
+                    preview: previewBox.player,
+                    engine: engine,
+                    engineSupportsVoice: engineSupportsVoice,
+                    voice: voice,
+                    text: previewText
+                )
+            }
+        }
+    }
+}
+
 struct MultiVoiceSettingsView: View {
     let bookKey: String
     let bookName: String
     let engine: HttpTTS?
+    let onEnabledChanged: ((Bool) -> Void)?
     /// 离开页面时设置有变化则回调（阅读页据此重新开始朗读）。
     let onChange: () -> Void
 
     private let store = MultiVoiceStore()
     @State private var settings = MultiVoiceSettings()
     @State private var cast = MultiVoiceBookCast()
+    @State private var sortedRoleNames: [String] = []
+    @State private var presetsByVoice: [String: MultiVoicePreset] = [:]
+    @State private var malePresetCount = 0
+    @State private var femalePresetCount = 0
+    @State private var missingDefaultPresetCount = 0
     @State private var loaded = false
     @State private var changed = false
     @State private var newPresetName = ""
@@ -66,39 +388,66 @@ struct MultiVoiceSettingsView: View {
     @State private var confirmsClearCast = false
     @State private var llmTesting = false
     @State private var llmTestResult: String?
-    @StateObject private var preview = MultiVoicePreviewPlayer()
+    @State private var voicePickerTarget: VoicePickerTarget?
+    @StateObject private var previewBox = MultiVoicePreviewBox()
+
+    init(
+        bookKey: String,
+        bookName: String,
+        engine: HttpTTS?,
+        onEnabledChanged: ((Bool) -> Void)? = nil,
+        onChange: @escaping () -> Void
+    ) {
+        self.bookKey = bookKey
+        self.bookName = bookName
+        self.engine = engine
+        self.onEnabledChanged = onEnabledChanged
+        self.onChange = onChange
+    }
 
     private var engineSupportsVoice: Bool {
         engine?.url.contains("speakVoice") == true
     }
 
-    private var sortedRoles: [(name: String, role: MultiVoiceBookCast.Role)] {
-        cast.roles.map { ($0.key, $0.value) }
-            .sorted { $0.role.lineCount != $1.role.lineCount ? $0.role.lineCount > $1.role.lineCount : $0.name < $1.name }
-    }
-
-    private var missingDefaultPresetCount: Int {
-        let existing = Set(settings.presets.map(\.voice))
-        return MultiVoiceSettings.fishAudioDefault.presets.filter { !existing.contains($0.voice) }.count
-    }
-
     private var presetSectionHeader: String {
-        let male = settings.presets.filter { $0.gender == .male }.count
-        let female = settings.presets.filter { $0.gender == .female }.count
-        return "音色库（男 \(male) · 女 \(female)）"
+        "音色库（男 \(malePresetCount) · 女 \(femalePresetCount)）"
     }
 
     var body: some View {
         Form {
             Section {
-                Toggle("启用多人朗读", isOn: settingsBinding(\.isEnabled))
+                Toggle("启用多人朗读", isOn: enabledBinding)
             } footer: {
                 Text(statusFooter)
             }
 
             Section {
-                voicePicker("旁白", selection: settingsBinding(\.narratorVoice), emptyTitle: "引擎默认")
-                voicePicker("认不出说话人的对白", selection: settingsBinding(\.unknownDialogueVoice), emptyTitle: "同旁白")
+                MultiVoiceSelectorRow(
+                    title: "旁白",
+                    valueTitle: displayVoiceName(for: settings.narratorVoice, emptyTitle: "引擎默认")
+                ) {
+                    presentVoicePicker(
+                        id: "narrator",
+                        kind: .narrator,
+                        title: "旁白音色",
+                        currentVoice: settings.narratorVoice,
+                        emptyTitle: "引擎默认",
+                        preferredGender: .male
+                    )
+                }
+                MultiVoiceSelectorRow(
+                    title: "认不出说话人的对白",
+                    valueTitle: displayVoiceName(for: settings.unknownDialogueVoice, emptyTitle: "同旁白")
+                ) {
+                    presentVoicePicker(
+                        id: "unknownDialogue",
+                        kind: .unknownDialogue,
+                        title: "未识别对白音色",
+                        currentVoice: settings.unknownDialogueVoice,
+                        emptyTitle: "同旁白",
+                        preferredGender: .unknown
+                    )
+                }
             } header: {
                 Text("旁白")
             }
@@ -106,20 +455,40 @@ struct MultiVoiceSettingsView: View {
             llmSection
 
             Section {
-                if sortedRoles.isEmpty {
+                if sortedRoleNames.isEmpty {
                     Text("还没有识别到角色。开启后朗读一章，这里会列出对白里出现的角色。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                ForEach(sortedRoles, id: \.name) { item in
-                    roleRow(name: item.name, role: item.role)
+                ForEach(sortedRoleNames, id: \.self) { name in
+                    if let role = cast.roles[name] {
+                        MultiVoiceRoleRow(
+                            name: name,
+                            role: role,
+                            voiceTitle: displayVoiceName(for: role.voice, emptyTitle: "引擎默认"),
+                            engine: engine,
+                            engineSupportsVoice: engineSupportsVoice,
+                            preview: previewBox.player,
+                            genderBinding: roleBinding(name, \.gender, fallback: role.gender)
+                        ) {
+                            presentVoicePicker(
+                                id: "role:\(name)",
+                                kind: .role(name),
+                                title: "\(name) 的音色",
+                                currentVoice: role.voice,
+                                emptyTitle: "引擎默认",
+                                preferredGender: role.gender
+                            )
+                        }
+                    }
                 }
                 .onDelete { offsets in
-                    let names = offsets.map { sortedRoles[$0].name }
+                    let names = offsets.compactMap { sortedRoleNames.indices.contains($0) ? sortedRoleNames[$0] : nil }
                     names.forEach { cast.roles.removeValue(forKey: $0) }
+                    rebuildRoleOrder()
                     saveCast()
                 }
-                if !cast.roles.isEmpty {
+                if !sortedRoleNames.isEmpty {
                     Button("清空本书角色表", systemImage: "trash", role: .destructive) { confirmsClearCast = true }
                 }
             } header: {
@@ -130,20 +499,16 @@ struct MultiVoiceSettingsView: View {
 
             Section {
                 ForEach(settings.presets) { preset in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(preset.name)
-                            Text("\(preset.gender.title) · \(preset.voice)")
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        previewButton(voice: preset.voice)
-                    }
+                    MultiVoicePresetRow(
+                        preset: preset,
+                        engine: engine,
+                        engineSupportsVoice: engineSupportsVoice,
+                        preview: previewBox.player
+                    )
                 }
                 .onDelete { offsets in
                     settings.presets.remove(atOffsets: offsets)
+                    rebuildPresetCaches()
                     saveSettings()
                 }
                 TextField("音色名称", text: $newPresetName)
@@ -164,6 +529,7 @@ struct MultiVoiceSettingsView: View {
                     // 保留自己加的音色，只补上默认库里缺的（新版本新增的音色也从这里补进来）。
                     let existing = Set(settings.presets.map(\.voice))
                     settings.presets += MultiVoiceSettings.fishAudioDefault.presets.filter { !existing.contains($0.voice) }
+                    rebuildPresetCaches()
                     saveSettings()
                 }
             } header: {
@@ -172,9 +538,7 @@ struct MultiVoiceSettingsView: View {
                 Text("新角色按性别从这里挑音色，尽量不重复。默认音色包含 Fish Audio 公开通用音色与热门明星音色。")
             }
 
-            if let error = preview.errorMessage {
-                Section { Text(error).font(.footnote).foregroundStyle(.red) }
-            }
+            MultiVoicePreviewErrorSection(preview: previewBox.player)
         }
         .navigationTitle("多人朗读")
         .navigationBarTitleDisplayMode(.inline)
@@ -182,18 +546,34 @@ struct MultiVoiceSettingsView: View {
             guard !loaded else { return }
             settings = store.loadSettings()
             cast = store.loadCast(bookKey: bookKey)
+            rebuildPresetCaches()
+            rebuildRoleOrder()
             loaded = true
         }
         .onDisappear {
-            preview.stop()
+            previewBox.player.stop()
             if changed {
                 changed = false
                 onChange()
             }
         }
+        .sheet(item: $voicePickerTarget) { target in
+            MultiVoicePickerSheet(
+                title: target.title,
+                emptyTitle: target.emptyTitle,
+                selectedVoice: target.currentVoice,
+                preferredGender: target.preferredGender,
+                presets: settings.presets,
+                engine: engine,
+                engineSupportsVoice: engineSupportsVoice
+            ) { voice in
+                applyPickedVoice(voice, for: target.kind)
+            }
+        }
         .confirmationDialog("清空本书角色表？", isPresented: $confirmsClearCast, titleVisibility: .visible) {
             Button("清空", role: .destructive) {
                 cast = .init()
+                rebuildRoleOrder()
                 saveCast()
             }
         }
@@ -268,6 +648,17 @@ struct MultiVoiceSettingsView: View {
         }
     }
 
+    private var enabledBinding: Binding<Bool> {
+        Binding(
+            get: { settings.isEnabled },
+            set: { value in
+                settings.isEnabled = value
+                onEnabledChanged?(value)
+                saveSettings()
+            }
+        )
+    }
+
     private func llmBinding<Value>(_ keyPath: WritableKeyPath<MultiVoiceLLMConfig, Value>) -> Binding<Value> {
         Binding(
             get: { settings.llm[keyPath: keyPath] },
@@ -286,57 +677,80 @@ struct MultiVoiceSettingsView: View {
         return "按引号把正文切成旁白和对白，用「XX说：」等写法判断说话人，每个角色一个音色。请求数会比普通朗读多 2～3 倍。"
     }
 
-    @ViewBuilder
-    private func roleRow(name: String, role: MultiVoiceBookCast.Role) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(name).font(.headline)
-                Text("\(role.lineCount) 句").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                previewButton(voice: role.voice, text: "我是\(name)。")
-            }
-            Picker("性别", selection: roleBinding(name, \.gender, fallback: role.gender)) {
-                ForEach(SpeechGender.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            voicePicker("音色", selection: roleBinding(name, \.voice, fallback: role.voice), emptyTitle: "引擎默认")
+    private func displayVoiceName(for voice: String, emptyTitle: String) -> String {
+        guard !voice.isEmpty else { return emptyTitle }
+        if let preset = presetsByVoice[voice] {
+            return "\(preset.name)（\(preset.gender.title)）"
         }
-        .padding(.vertical, 2)
+        return voice
     }
 
-    private func voicePicker(_ title: String, selection: Binding<String>, emptyTitle: String) -> some View {
-        Picker(title, selection: selection) {
-            Text(emptyTitle).tag("")
-            ForEach(settings.presets) { preset in
-                Text("\(preset.name)（\(preset.gender.title)）").tag(preset.voice)
-            }
-            let current = selection.wrappedValue
-            if !current.isEmpty, !settings.presets.contains(where: { $0.voice == current }) {
-                Text(current).tag(current)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func previewButton(voice: String, text: String = "从前，森林里住着一只爱读书的小浣熊。") -> some View {
-        if let engine, engineSupportsVoice {
-            Button {
-                preview.toggle(engine: engine, voice: voice, text: text)
-            } label: {
-                Image(systemName: preview.playingVoice == voice ? "stop.circle" : "play.circle")
-            }
-            .buttonStyle(.borderless)
-        }
-    }
-
-    private func settingsBinding<Value>(_ keyPath: WritableKeyPath<MultiVoiceSettings, Value>) -> Binding<Value> {
-        Binding(
-            get: { settings[keyPath: keyPath] },
-            set: {
-                settings[keyPath: keyPath] = $0
-                saveSettings()
-            }
+    private func presentVoicePicker(
+        id: String,
+        kind: VoicePickerTarget.Kind,
+        title: String,
+        currentVoice: String,
+        emptyTitle: String,
+        preferredGender: SpeechGender
+    ) {
+        previewBox.player.stop()
+        voicePickerTarget = VoicePickerTarget(
+            id: id,
+            kind: kind,
+            title: title,
+            currentVoice: currentVoice,
+            emptyTitle: emptyTitle,
+            preferredGender: preferredGender
         )
+    }
+
+    private func applyPickedVoice(_ voice: String, for kind: VoicePickerTarget.Kind) {
+        switch kind {
+        case .narrator:
+            guard settings.narratorVoice != voice else { return }
+            settings.narratorVoice = voice
+            saveSettings()
+        case .unknownDialogue:
+            guard settings.unknownDialogueVoice != voice else { return }
+            settings.unknownDialogueVoice = voice
+            saveSettings()
+        case .role(let name):
+            guard var role = cast.roles[name] else { return }
+            guard role.voice != voice || !role.isUserAssigned else { return }
+            role.voice = voice
+            role.isUserAssigned = true
+            cast.roles[name] = role
+            saveCast()
+        }
+    }
+
+    private func rebuildRoleOrder() {
+        sortedRoleNames = cast.roles
+            .sorted {
+                if $0.value.lineCount != $1.value.lineCount {
+                    return $0.value.lineCount > $1.value.lineCount
+                }
+                return $0.key < $1.key
+            }
+            .map(\.key)
+    }
+
+    private func rebuildPresetCaches() {
+        var lookup: [String: MultiVoicePreset] = [:]
+        lookup.reserveCapacity(settings.presets.count)
+        var male = 0
+        var female = 0
+        for preset in settings.presets {
+            lookup[preset.voice] = preset
+            if preset.gender == .male { male += 1 }
+            else if preset.gender == .female { female += 1 }
+        }
+        presetsByVoice = lookup
+        malePresetCount = male
+        femalePresetCount = female
+        missingDefaultPresetCount = MultiVoiceSettings.fishAudioDefault.presets.reduce(into: 0) { count, preset in
+            if lookup[preset.voice] == nil { count += 1 }
+        }
     }
 
     private func roleBinding<Value>(
@@ -364,6 +778,7 @@ struct MultiVoiceSettingsView: View {
         settings.presets.append(.init(voice: voice, name: name.isEmpty ? voice : name, gender: newPresetGender))
         newPresetName = ""
         newPresetVoice = ""
+        rebuildPresetCaches()
         saveSettings()
     }
 

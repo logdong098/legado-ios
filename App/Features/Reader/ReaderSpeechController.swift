@@ -110,9 +110,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     @Published private(set) var isPaused = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var completionCount = 0
-    @Published private(set) var currentSegmentIndex = 0
-    /// 当前朗读位置在正文里的 UTF-16 字符偏移（句内也会随进度推进，供边听边看及时翻页）。
-    @Published private(set) var currentCharacterPosition: Int?
+    private(set) var currentSegmentIndex = 0
+    /// 当前朗读位置在正文里的 UTF-16 字符偏移（句内也会随进度推进，供边听边看及时翻页；不走 @Published 以免 120ms 刷新拖垮整个阅读页与设置弹窗）。
+    private(set) var currentCharacterPosition: Int?
     private let synthesizer = AVSpeechSynthesizer()
     private let httpService = HttpTTSService()
     private var audioPlayer: AVAudioPlayer?
@@ -175,6 +175,20 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     var onNextChapter: (() -> Void)?
     var onPreviousChapter: (() -> Void)?
     var onRemoteStop: (() -> Void)?
+    var onSegmentIndexChanged: ((Int) -> Void)?
+    var onCharacterPositionChanged: ((Int?) -> Void)?
+
+    private func updateSegmentIndex(_ index: Int) {
+        guard currentSegmentIndex != index else { return }
+        currentSegmentIndex = index
+        onSegmentIndexChanged?(index)
+    }
+
+    private func updateCharacterPosition(_ position: Int?) {
+        guard currentCharacterPosition != position else { return }
+        currentCharacterPosition = position
+        onCharacterPositionChanged?(position)
+    }
 
     override init() {
         super.init()
@@ -474,9 +488,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             self?.stop()
         }
         gaplessQueue = queue
-        gaplessClipStarted(index, voicedDuration: nil)
         isSpeaking = true
         isPaused = false
+        gaplessClipStarted(index, voicedDuration: nil)
         queue.start(from: index)
         updateNowPlaying()
     }
@@ -496,10 +510,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
 
     private func gaplessClipStarted(_ index: Int, voicedDuration: TimeInterval?) {
         httpSegmentIndex = index
-        currentSegmentIndex = resolvedHTTPParagraphIndex(for: index)
+        let nextSegment = resolvedHTTPParagraphIndex(for: index)
         if httpRanges.indices.contains(index), httpRanges[index].length > 0 {
             let range = httpRanges[index]
-            currentCharacterPosition = range.location
+            updateCharacterPosition(range.location)
             if let voicedDuration, voicedDuration > 0, httpSegments.indices.contains(index) {
                 startProgressTicker(text: httpSegments[index], range: range, duration: voicedDuration)
             } else {
@@ -508,6 +522,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         } else {
             stopProgressTicker()
         }
+        updateSegmentIndex(nextSegment)
     }
 
     private func restartGapless(at index: Int) {
@@ -709,14 +724,15 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         )
         utterance.pitchMultiplier = 1
         synthesizer.speak(utterance)
-        currentSegmentIndex = systemSourceParagraphIndices.indices.contains(systemSegmentIndex)
-            ? systemSourceParagraphIndices[systemSegmentIndex]
-            : (segmentIndexOffset + systemSegmentIndex)
-        if systemRanges.indices.contains(systemSegmentIndex), systemRanges[systemSegmentIndex].length > 0 {
-            currentCharacterPosition = systemRanges[systemSegmentIndex].location
-        }
         isSpeaking = true
         isPaused = false
+        if systemRanges.indices.contains(systemSegmentIndex), systemRanges[systemSegmentIndex].length > 0 {
+            updateCharacterPosition(systemRanges[systemSegmentIndex].location)
+        }
+        let nextSegment = systemSourceParagraphIndices.indices.contains(systemSegmentIndex)
+            ? systemSourceParagraphIndices[systemSegmentIndex]
+            : (segmentIndexOffset + systemSegmentIndex)
+        updateSegmentIndex(nextSegment)
         updateNowPlaying()
     }
 
@@ -804,10 +820,10 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         stopProgressTicker()
         let text = httpSegments[httpSegmentIndex]
         let voice = httpVoices.indices.contains(httpSegmentIndex) ? httpVoices[httpSegmentIndex] : ""
-        currentSegmentIndex = resolvedHTTPParagraphIndex(for: httpSegmentIndex)
         if httpRanges.indices.contains(httpSegmentIndex), httpRanges[httpSegmentIndex].length > 0 {
-            currentCharacterPosition = httpRanges[httpSegmentIndex].location
+            updateCharacterPosition(httpRanges[httpSegmentIndex].location)
         }
+        updateSegmentIndex(resolvedHTTPParagraphIndex(for: httpSegmentIndex))
         let rate = speechRate + 5
         httpTask?.cancel()
         httpTask = Task { [weak self] in
@@ -945,9 +961,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             utf16Range: clipProgressRange,
             fraction: min(max(fraction, 0), 1)
         )
-        if currentCharacterPosition != position {
-            currentCharacterPosition = position
-        }
+        updateCharacterPosition(position)
     }
 
     private func incrementalPlayerDidFinish() {
@@ -1001,9 +1015,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         let base = systemRanges[systemSegmentIndex]
         guard base.length > 0 else { return }
         let pos = base.location + min(characterRange.location, max(base.length - 1, 0))
-        if currentCharacterPosition != pos {
-            currentCharacterPosition = pos
-        }
+        updateCharacterPosition(pos)
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {

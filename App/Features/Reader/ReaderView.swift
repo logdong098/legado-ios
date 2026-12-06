@@ -54,6 +54,8 @@ struct ReaderView: View {
     @State private var isWaitingForNextChapter = false
     @State private var isWaitingForPreviousChapter = false
     @State private var httpTTSEngines: [HttpTTS] = []
+    @State private var systemTTSVoices: [SystemTTSVoiceOption] = []
+    @State private var multiVoiceEnabled = false
     @State private var resumesSpeechAfterChapterLoad = false
     @State private var speechTimerTask: Task<Void, Never>?
     @State private var speechNavigationTask: Task<Void, Never>?
@@ -210,6 +212,8 @@ struct ReaderView: View {
             activity.beginReading(book)
             speech.onNextChapter = { moveSpeechToChapter(direction: 1) }
             speech.onPreviousChapter = { moveSpeechToChapter(direction: -1) }
+            speech.onSegmentIndexChanged = { index in handleSpeechSegmentChanged(index) }
+            speech.onCharacterPositionChanged = { position in handleSpeechCharacterPositionChanged(position) }
             speech.onRemoteStop = {
                 speechNavigationTask?.cancel()
                 speechNavigationTask = nil
@@ -228,7 +232,9 @@ struct ReaderView: View {
             }
             backgroundImage = ReaderBackgroundStore.load()
             ReaderScreenOrientation.apply(screenOrientation)
+            multiVoiceEnabled = MultiVoiceStore().loadSettings().isEnabled
             Task { await loadHTTPEngines() }
+            Task { systemTTSVoices = await SystemTTSVoiceCache.loadIfNeeded() }
             if ProcessInfo.processInfo.arguments.contains("-uiDemoBookmarks") {
                 showsBookmarks = true
             }
@@ -257,6 +263,8 @@ struct ReaderView: View {
             resumesSpeechAfterChapterLoad = false
             speech.onNextChapter = nil
             speech.onPreviousChapter = nil
+            speech.onSegmentIndexChanged = nil
+            speech.onCharacterPositionChanged = nil
             speech.onRemoteStop = nil
         }
         .overlay(alignment: .bottom) {
@@ -384,21 +392,6 @@ struct ReaderView: View {
             } else {
                 continueSpeechToNextChapter()
             }
-        }
-        .onChange(of: speech.currentSegmentIndex) { index in
-            guard speech.isSpeaking, model.paragraphs.indices.contains(index), !readAloudByPage else { return }
-            // 分页模式下由 currentCharacterPosition 精确驱动翻页；滚动模式或尚未计算页范围时按段落跳转。
-            guard pageAnimation == 3 || readerPageRanges.isEmpty || speech.currentCharacterPosition == nil else { return }
-            jumpReader(to: model.paragraphs[index].id)
-        }
-        .onChange(of: speech.currentCharacterPosition) { position in
-            guard let position, speech.isSpeaking, !readAloudByPage, pageAnimation != 3,
-                  !readerPageRanges.isEmpty,
-                  let targetPage = SpeechPageFollower.pageIndex(forUTF16Position: position, in: readerPageRanges) else { return }
-            guard targetPage != lastSpeechTrackedPage else { return }
-            lastSpeechTrackedPage = targetPage
-            guard targetPage != currentPage - 1 else { return }
-            jumpReader(to: readerPageRanges[targetPage].location)
         }
         .onChange(of: readAloudByPage) { _ in
             restartSpeechAfterReaderLayoutChange()
@@ -1758,7 +1751,10 @@ struct ReaderView: View {
                         MultiVoiceSettingsView(
                             bookKey: model.book.bookUrl,
                             bookName: model.book.name,
-                            engine: selectedHTTPEngine
+                            engine: selectedHTTPEngine,
+                            onEnabledChanged: { enabled in
+                                multiVoiceEnabled = enabled
+                            }
                         ) {
                             restartSpeechIfActive()
                         }
@@ -1766,14 +1762,17 @@ struct ReaderView: View {
                         HStack {
                             Text("多人朗读")
                             Spacer()
-                            Text(MultiVoiceStore().loadSettings().isEnabled ? "已开启" : "关闭")
+                            Text(multiVoiceEnabled ? "已开启" : "关闭")
                                 .foregroundStyle(.secondary)
                         }
                     }
                     Picker("系统声音", selection: $systemTTSVoice) {
                         Text("系统默认中文声音").tag("")
-                        ForEach(systemTTSVoices, id: \.identifier) { voice in
-                            Text("\(voice.name)（\(voice.language)）").tag(voice.identifier)
+                        ForEach(systemTTSVoices) { voice in
+                            Text("\(voice.name)（\(voice.language)）").tag(voice.id)
+                        }
+                        if !systemTTSVoice.isEmpty, !systemTTSVoices.contains(where: { $0.id == systemTTSVoice }) {
+                            Text("已选系统声音").tag(systemTTSVoice)
                         }
                     }
                     Toggle("跟随系统语速", isOn: $ttsFollowSystem)
@@ -1813,6 +1812,12 @@ struct ReaderView: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { showsReaderSettings = false }
+                }
+            }
+            .task {
+                multiVoiceEnabled = MultiVoiceStore().loadSettings().isEnabled
+                if systemTTSVoices.isEmpty {
+                    systemTTSVoices = await SystemTTSVoiceCache.loadIfNeeded()
                 }
             }
         }
@@ -2487,16 +2492,27 @@ struct ReaderView: View {
         return defaults.integer(forKey: "pageAnim")
     }
 
+    private func handleSpeechSegmentChanged(_ index: Int) {
+        guard speech.isSpeaking, model.paragraphs.indices.contains(index), !readAloudByPage else { return }
+        // 分页模式下由 currentCharacterPosition 精确驱动翻页；滚动模式或尚未计算页范围时按段落跳转。
+        guard pageAnimation == 3 || readerPageRanges.isEmpty || speech.currentCharacterPosition == nil else { return }
+        jumpReader(to: model.paragraphs[index].id)
+    }
+
+    private func handleSpeechCharacterPositionChanged(_ position: Int?) {
+        guard let position, speech.isSpeaking, !readAloudByPage, pageAnimation != 3,
+              !readerPageRanges.isEmpty,
+              let targetPage = SpeechPageFollower.pageIndex(forUTF16Position: position, in: readerPageRanges) else { return }
+        guard targetPage != lastSpeechTrackedPage else { return }
+        lastSpeechTrackedPage = targetPage
+        guard targetPage != currentPage - 1 else { return }
+        jumpReader(to: readerPageRanges[targetPage].location)
+    }
+
     private var selectedHTTPEngine: HttpTTS? {
         let value = model.book.readConfig?.ttsEngine ?? appTTSEngine
         guard let id = Int64(value) else { return nil }
         return httpTTSEngines.first { $0.id == id }
-    }
-
-    private var systemTTSVoices: [AVSpeechSynthesisVoice] {
-        AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.hasPrefix("zh") }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private var bookTTSEngineBinding: Binding<String> {
@@ -2522,6 +2538,38 @@ struct ReaderView: View {
         }
         httpTTSEngines = values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         if !appTTSEngine.isEmpty, selectedHTTPEngine == nil { appTTSEngine = "" }
+    }
+}
+
+private struct SystemTTSVoiceOption: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let language: String
+}
+
+@MainActor
+private enum SystemTTSVoiceCache {
+    private(set) static var voices: [SystemTTSVoiceOption] = []
+    private static var hasLoaded = false
+    private static var loadTask: Task<[SystemTTSVoiceOption], Never>?
+
+    static func loadIfNeeded() async -> [SystemTTSVoiceOption] {
+        if hasLoaded { return voices }
+        if let existing = loadTask {
+            return await existing.value
+        }
+        let task = Task.detached(priority: .utility) { () -> [SystemTTSVoiceOption] in
+            AVSpeechSynthesisVoice.speechVoices()
+                .filter { $0.language.hasPrefix("zh") }
+                .map { SystemTTSVoiceOption(id: $0.identifier, name: $0.name, language: $0.language) }
+                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        loadTask = task
+        let loaded = await task.value
+        voices = loaded
+        hasLoaded = true
+        loadTask = nil
+        return loaded
     }
 }
 
