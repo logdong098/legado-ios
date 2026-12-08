@@ -7,7 +7,7 @@ on:
 
 jobs:
   core-tests:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: maxim-lobanov/setup-xcode@v1
@@ -17,7 +17,7 @@ jobs:
         run: swift test --disable-sandbox
 
   ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: maxim-lobanov/setup-xcode@v1
