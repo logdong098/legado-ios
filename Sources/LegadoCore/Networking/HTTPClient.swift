@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import Network
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -193,6 +194,123 @@ public protocol ProxyHTTPTransport: HTTPTransport {
     func data(for request: URLRequest, proxy: String) async throws -> HTTPResponse
 }
 
+public protocol ConnectionResettableHTTPTransport: HTTPTransport {
+    func resetConnections() async
+}
+
+/// 区分可因网络波动自动恢复的连接/超时错误，以及业务/内容错误。
+public enum NetworkErrorClassifier {
+    private static let transientURLErrorCodes: Set<URLError.Code> = [
+        .timedOut,
+        .cannotFindHost,
+        .cannotConnectToHost,
+        .networkConnectionLost,
+        .dnsLookupFailed,
+        .notConnectedToInternet,
+        .secureConnectionFailed,
+        .cannotLoadFromNetwork,
+        .internationalRoamingOff,
+        .callIsActive,
+        .dataNotAllowed,
+        .resourceUnavailable
+    ]
+
+    /// 判断是否为网络抖动/断网/超时等可重连恢复的错误（会向下检查底层 error）。
+    public static func isNetworkError(_ error: Error) -> Bool {
+        isNetworkError(error, depth: 0)
+    }
+
+    /// 判断是否为 URLSession 重建作废导致的被动取消（而非调用方取消）。
+    public static func isSessionResetCancellation(_ error: Error) -> Bool {
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
+    private static func isNetworkError(_ error: Error, depth: Int) -> Bool {
+        guard depth < 4 else { return false }
+        if error is CancellationError { return false }
+        if let urlError = error as? URLError {
+            return transientURLErrorCodes.contains(urlError.code)
+        }
+        if error is NWError {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return transientURLErrorCodes.contains(URLError.Code(rawValue: nsError.code))
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isNetworkError(underlying, depth: depth + 1)
+        }
+        return false
+    }
+}
+
+/// 监听系统网络路径，在断网恢复或接口切换（Wi-Fi ↔ 蜂窝）时触发立即重试。
+public final class NetworkRecoveryMonitor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "io.legado.tts.network-monitor")
+    private let lock = NSLock()
+    private var monitor: NWPathMonitor?
+    private var lastStatus: NWPath.Status?
+    private var lastInterfaceTypes: Set<NWInterface.InterfaceType> = []
+    private var onRecovered: (@Sendable () -> Void)?
+
+    public init() {}
+
+    deinit { stop() }
+
+    public func start(onRecovered: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let previous = monitor
+        let newMonitor = NWPathMonitor()
+        monitor = newMonitor
+        lastStatus = nil
+        lastInterfaceTypes = []
+        self.onRecovered = onRecovered
+        lock.unlock()
+        previous?.cancel()
+
+        newMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let interfaces = Set(path.availableInterfaces.map(\.type))
+            self.lock.lock()
+            guard self.monitor === newMonitor else {
+                self.lock.unlock()
+                return
+            }
+            let prevStatus = self.lastStatus
+            let prevInterfaces = self.lastInterfaceTypes
+            self.lastStatus = path.status
+            self.lastInterfaceTypes = interfaces
+            let callback = self.onRecovered
+            self.lock.unlock()
+
+            guard path.status == .satisfied, let prevStatus else { return }
+            if prevStatus != .satisfied || prevInterfaces != interfaces {
+                callback?()
+            }
+        }
+        newMonitor.start(queue: queue)
+    }
+
+    public func stop() {
+        lock.lock()
+        let current = monitor
+        monitor = nil
+        lastStatus = nil
+        lastInterfaceTypes = []
+        onRecovered = nil
+        lock.unlock()
+        current?.cancel()
+    }
+}
+
 public enum HTTPClientError: Error, LocalizedError, Sendable {
     case nonHTTPResponse
     case statusCode(Int)
@@ -207,7 +325,7 @@ public enum HTTPClientError: Error, LocalizedError, Sendable {
     }
 }
 
-public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTransport, @unchecked Sendable {
+public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTransport, ConnectionResettableHTTPTransport, @unchecked Sendable {
     public static let shared = URLSessionHTTPTransport()
     private let configuration: URLSessionConfiguration
     private let settingsStore: ApplicationSettingsStore
@@ -225,6 +343,16 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
     }
 
     deinit { cachedSession?.finishTasksAndInvalidate() }
+
+    /// 丢弃并作废当前缓存的 URLSession，下一次请求会重建连接池，避免网络切换后复用僵死连接。
+    public func resetConnections() {
+        lock.lock()
+        let oldSession = cachedSession
+        cachedSession = nil
+        cachedSettings = nil
+        lock.unlock()
+        oldSession?.invalidateAndCancel()
+    }
 
     private func configuredSession(settings: ApplicationSettings) throws -> URLSession {
         lock.lock()

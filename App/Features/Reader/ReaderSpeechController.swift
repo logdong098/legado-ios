@@ -7,20 +7,23 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
     private let queue = DispatchQueue(label: "io.legado.tts.stream-loader")
     private let contentType: String?
     private let expectedLength: Int64
+    private let onError: (@Sendable (Error) -> Void)?
     private var data = Data()
     private var pending: [AVAssetResourceLoadingRequest] = []
     private var finished = false
+    private var cancelled = false
     private var failure: Error?
     private var consumeTask: Task<Void, Never>?
 
-    init(stream: HttpTTSAudioStream) {
+    init(stream: HttpTTSAudioStream, onError: (@Sendable (Error) -> Void)? = nil) {
         contentType = stream.contentType
         expectedLength = stream.expectedContentLength ?? 0
+        self.onError = onError
         super.init()
         consumeTask = Task { [weak self] in
             do {
                 for try await chunk in stream.chunks {
-                    guard let self else { return }
+                    guard let self, !Task.isCancelled else { return }
                     self.queue.async { [weak self] in
                         self?.data.append(chunk)
                         self?.processPendingRequests()
@@ -31,10 +34,13 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
                     self?.processPendingRequests()
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 self?.queue.async { [weak self] in
-                    self?.failure = error
-                    self?.finished = true
-                    self?.processPendingRequests()
+                    guard let self, !self.cancelled else { return }
+                    self.failure = error
+                    self.finished = true
+                    self.processPendingRequests()
+                    self.onError?(error)
                 }
             }
         }
@@ -45,10 +51,12 @@ private final class IncrementalAudioResourceLoader: NSObject, AVAssetResourceLoa
     func cancel() {
         consumeTask?.cancel()
         queue.async { [weak self] in
-            guard let self, !finished else { return }
-            failure = CancellationError()
-            finished = true
-            processPendingRequests()
+            guard let self else { return }
+            self.cancelled = true
+            guard !self.finished else { return }
+            self.failure = CancellationError()
+            self.finished = true
+            self.processPendingRequests()
         }
     }
 
@@ -113,13 +121,27 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     private(set) var currentSegmentIndex = 0
     /// 当前朗读位置在正文里的 UTF-16 字符偏移（句内也会随进度推进，供边听边看及时翻页；不走 @Published 以免 120ms 刷新拖垮整个阅读页与设置弹窗）。
     private(set) var currentCharacterPosition: Int?
+    private static let reconnectingMessage = "网络不稳定，正在重连…"
+    private static let streamStallTimeout: TimeInterval = 8
+    private static let retryBaseDelay: TimeInterval = 1
+    private static let retryMaxDelay: TimeInterval = 15
+    /// 连续重连超过这个时长仍未恢复，就停止朗读并提示错误（例如朗读引擎地址失效）。
+    static let maxReconnectDuration: TimeInterval = 120
+
     private let synthesizer = AVSpeechSynthesizer()
     private let httpService = HttpTTSService()
     private var audioPlayer: AVAudioPlayer?
     private var streamPlayer: AVPlayer?
     private var streamLoader: IncrementalAudioResourceLoader?
     private var streamCompletionToken: NSObjectProtocol?
+    private var streamFailedToken: NSObjectProtocol?
+    private var streamWatchdogTask: Task<Void, Never>?
     private var httpTask: Task<Void, Never>?
+    private var httpRetryTask: Task<Void, Never>?
+    private var httpRetryAttempt = 0
+    private var httpRetryStartedAt: Date?
+    private var httpPlaybackGeneration = 0
+    nonisolated(unsafe) private var httpNetworkMonitor: NetworkRecoveryMonitor?
     private var httpPrefetchTasks: [Task<Void, Never>] = []
     private var httpSegments: [String] = []
     /// 与 httpSegments 一一对应：每个片段用的音色（空 = 引擎默认）、所属段落下标、在正文中的 UTF-16 范围。
@@ -198,6 +220,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     deinit {
+        httpNetworkMonitor?.stop()
         notificationTokens.forEach(NotificationCenter.default.removeObserver)
         remoteCommandTargets.forEach { command, target in command.removeTarget(target) }
     }
@@ -219,25 +242,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func stop(deactivatingSession: Bool = true) {
-        stopProgressTicker()
         gaplessQueue?.stop()
         gaplessQueue = nil
         llmTask?.cancel()
         llmTask = nil
         multiVoiceContext = nil
         synthesizer.stopSpeaking(at: .word)
-        audioPlayer?.stop()
-        audioPlayer = nil
-        streamPlayer?.pause()
-        streamLoader?.cancel()
-        streamPlayer = nil
-        streamLoader = nil
-        if let streamCompletionToken {
-            NotificationCenter.default.removeObserver(streamCompletionToken)
-            self.streamCompletionToken = nil
-        }
-        httpTask?.cancel()
-        httpTask = nil
+        stopCurrentHTTPPlayback(preserveRetryState: false)
         httpPrefetchTasks.forEach { $0.cancel() }
         httpPrefetchTasks.removeAll()
         httpSegments = []
@@ -257,6 +268,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         continuesAcrossChapters = false
         isSpeaking = false
         isPaused = false
+        if errorMessage == Self.reconnectingMessage { errorMessage = nil }
         if deactivatingSession {
             updateNowPlaying()
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -483,6 +495,14 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             self?.gaplessClipStarted(index, voicedDuration: voicedDuration)
         }
         queue.onFinish = { [weak self] in self?.finishNaturally() }
+        queue.onWaitingForNetworkChange = { [weak self] waiting in
+            guard let self else { return }
+            if waiting {
+                self.errorMessage = Self.reconnectingMessage
+            } else if self.errorMessage == Self.reconnectingMessage {
+                self.errorMessage = nil
+            }
+        }
         queue.onError = { [weak self] error in
             self?.errorMessage = error.localizedDescription
             self?.stop()
@@ -550,16 +570,12 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
     }
 
     func pauseOrResumeHTTP(engine: HttpTTS, text: String, continuesAcrossChapters: Bool = false) {
-        if audioPlayer != nil || gaplessQueue != nil {
+        if audioPlayer != nil || streamPlayer != nil || gaplessQueue != nil {
             pauseOrResume(text: text, continuesAcrossChapters: continuesAcrossChapters)
         } else if isSpeaking {
-            httpTask?.cancel()
-            isSpeaking = false
-            isPaused = true
+            pausePlayback()
         } else if isPaused, httpEngine != nil {
-            isPaused = false
-            isSpeaking = true
-            playCurrentHTTPSegment()
+            resumePlayback()
         } else {
             speakHTTP(engine: engine, text: text, continuesAcrossChapters: continuesAcrossChapters)
         }
@@ -585,12 +601,12 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             streamPlayer.pause()
         } else if synthesizer.isSpeaking {
             synthesizer.pauseSpeaking(at: .word)
-        } else if httpTask != nil {
-            httpTask?.cancel()
-            httpTask = nil
+        } else if httpTask != nil || httpRetryTask != nil || isSpeaking {
+            stopCurrentHTTPPlayback(preserveRetryState: false)
         } else {
             return
         }
+        if errorMessage == Self.reconnectingMessage { errorMessage = nil }
         isPaused = true
         isSpeaking = false
         pauseProgressTicker()
@@ -612,6 +628,7 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             isSpeaking = true
         } else if httpEngine != nil, httpSegments.indices.contains(httpSegmentIndex) {
             isSpeaking = true
+            httpRetryAttempt = 0
             playCurrentHTTPSegment()
         } else {
             return
@@ -772,20 +789,46 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         }
     }
 
-    private func stopCurrentHTTPPlayback() {
+    private func stopCurrentHTTPPlayback(preserveRetryState: Bool = false) {
+        httpPlaybackGeneration &+= 1
         stopProgressTicker()
+        streamWatchdogTask?.cancel()
+        streamWatchdogTask = nil
         audioPlayer?.stop()
         audioPlayer = nil
         streamPlayer?.pause()
         streamLoader?.cancel()
         streamPlayer = nil
         streamLoader = nil
+        removeStreamObservers()
+        httpTask?.cancel()
+        httpTask = nil
+        if !preserveRetryState {
+            clearSingleVoiceNetworkRecovery()
+        }
+    }
+
+    private func removeStreamObservers() {
         if let streamCompletionToken {
             NotificationCenter.default.removeObserver(streamCompletionToken)
             self.streamCompletionToken = nil
         }
-        httpTask?.cancel()
-        httpTask = nil
+        if let streamFailedToken {
+            NotificationCenter.default.removeObserver(streamFailedToken)
+            self.streamFailedToken = nil
+        }
+    }
+
+    private func clearSingleVoiceNetworkRecovery() {
+        httpRetryTask?.cancel()
+        httpRetryTask = nil
+        httpRetryAttempt = 0
+        httpRetryStartedAt = nil
+        httpNetworkMonitor?.stop()
+        httpNetworkMonitor = nil
+        if errorMessage == Self.reconnectingMessage {
+            errorMessage = nil
+        }
     }
 
     private func changeSystemSegment(to index: Int) {
@@ -812,12 +855,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         center.playbackState = isSpeaking ? .playing : .paused
     }
 
-    private func playCurrentHTTPSegment() {
+    private func playCurrentHTTPSegment(forceBuffered: Bool = false, resetConnectionsFirst: Bool = false) {
         guard let engine = httpEngine, httpSegments.indices.contains(httpSegmentIndex) else {
             stop()
             return
         }
-        stopProgressTicker()
+        stopCurrentHTTPPlayback(preserveRetryState: true)
+        let generation = httpPlaybackGeneration
         let text = httpSegments[httpSegmentIndex]
         let voice = httpVoices.indices.contains(httpSegmentIndex) ? httpVoices[httpSegmentIndex] : ""
         if httpRanges.indices.contains(httpSegmentIndex), httpRanges[httpSegmentIndex].length > 0 {
@@ -825,25 +869,37 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         }
         updateSegmentIndex(resolvedHTTPParagraphIndex(for: httpSegmentIndex))
         let rate = speechRate + 5
-        httpTask?.cancel()
+        let useStream = streamsHTTPAudio && !forceBuffered
         httpTask = Task { [weak self] in
             guard let self else { return }
             do {
-                if streamsHTTPAudio {
+                if resetConnectionsFirst {
+                    await self.httpService.resetConnections()
+                    try Task.checkCancellation()
+                }
+                if useStream {
                     let stream = try await httpService.audioStream(engine: engine, text: text, speechRate: rate, voice: voice)
                     try Task.checkCancellation()
+                    guard generation == self.httpPlaybackGeneration else { return }
                     if stream.isIncremental, stream.expectedContentLength ?? 0 > 0 {
-                        playIncrementalHTTPStream(stream)
+                        playIncrementalHTTPStream(stream, generation: generation)
                     } else {
                         var data = Data()
-                        for try await chunk in stream.chunks { data.append(chunk) }
+                        for try await chunk in stream.chunks {
+                            try Task.checkCancellation()
+                            data.append(chunk)
+                        }
                         try Task.checkCancellation()
+                        guard generation == self.httpPlaybackGeneration else { return }
                         try playBufferedHTTPAudio(data)
+                        clearSingleVoiceNetworkRecovery()
                     }
                 } else {
                     let audio = try await httpService.audio(engine: engine, text: text, speechRate: rate, voice: voice)
                     try Task.checkCancellation()
+                    guard generation == self.httpPlaybackGeneration else { return }
                     try playBufferedHTTPAudio(audio.data)
+                    clearSingleVoiceNetworkRecovery()
                 }
                 isPaused = false
                 updateNowPlaying()
@@ -851,8 +907,13 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             } catch is CancellationError {
                 return
             } catch {
-                errorMessage = error.localizedDescription
-                stop()
+                guard generation == self.httpPlaybackGeneration, !Task.isCancelled else { return }
+                if NetworkErrorClassifier.isNetworkError(error) || NetworkErrorClassifier.isSessionResetCancellation(error) {
+                    scheduleSingleVoiceNetworkRetry(forceBuffered: forceBuffered, resetConnectionsFirst: false)
+                } else {
+                    errorMessage = error.localizedDescription
+                    stop()
+                }
             }
         }
     }
@@ -873,10 +934,20 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         }
     }
 
-    private func playIncrementalHTTPStream(_ stream: HttpTTSAudioStream) {
+    private func playIncrementalHTTPStream(_ stream: HttpTTSAudioStream, generation: Int) {
         let url = URL(string: "legado-tts-stream://audio/\(UUID().uuidString)")!
         let asset = AVURLAsset(url: url)
-        let loader = IncrementalAudioResourceLoader(stream: stream)
+        let loader = IncrementalAudioResourceLoader(stream: stream) { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self, self.httpPlaybackGeneration == generation, !self.isPaused else { return }
+                if NetworkErrorClassifier.isNetworkError(error) || NetworkErrorClassifier.isSessionResetCancellation(error) {
+                    self.handleStreamStallOrFailure(generation: generation)
+                } else {
+                    self.errorMessage = error.localizedDescription
+                    self.stop()
+                }
+            }
+        }
         loader.install(on: asset)
         let item = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: item)
@@ -887,10 +958,28 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             object: item,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.incrementalPlayerDidFinish() }
+            Task { @MainActor in self?.incrementalPlayerDidFinish(generation: generation) }
+        }
+        streamFailedToken = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let userError = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                guard let self, self.httpPlaybackGeneration == generation, !self.isPaused else { return }
+                let error = userError ?? self.streamPlayer?.currentItem?.error
+                if let error, !NetworkErrorClassifier.isNetworkError(error), !NetworkErrorClassifier.isSessionResetCancellation(error) {
+                    self.errorMessage = error.localizedDescription
+                    self.stop()
+                } else {
+                    self.handleStreamStallOrFailure(generation: generation)
+                }
+            }
         }
         player.play()
         isSpeaking = true
+        startStreamWatchdog(player: player, item: item, generation: generation)
         if httpRanges.indices.contains(httpSegmentIndex), httpRanges[httpSegmentIndex].length > 0,
            httpSegments.indices.contains(httpSegmentIndex) {
             startProgressTicker(
@@ -899,6 +988,101 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
                 duration: 0
             )
         }
+    }
+
+    /// 监控流式播放进度：若连续 8 秒无推进或播放项失败，则中断当前流并降级为整段缓冲重连。
+    private func startStreamWatchdog(player: AVPlayer, item: AVPlayerItem, generation: Int) {
+        streamWatchdogTask?.cancel()
+        streamWatchdogTask = Task { [weak self] in
+            var lastObservedSeconds = -1.0
+            var lastProgressAt = Date()
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled, self.httpPlaybackGeneration == generation else { return }
+                if self.isPaused {
+                    lastProgressAt = Date()
+                    continue
+                }
+                if item.status == .failed {
+                    if let error = item.error,
+                       !NetworkErrorClassifier.isNetworkError(error),
+                       !NetworkErrorClassifier.isSessionResetCancellation(error) {
+                        self.errorMessage = error.localizedDescription
+                        self.stop()
+                    } else {
+                        self.handleStreamStallOrFailure(generation: generation)
+                    }
+                    return
+                }
+                let seconds = player.currentTime().seconds
+                if seconds.isFinite, seconds > lastObservedSeconds + 0.05 {
+                    lastObservedSeconds = seconds
+                    lastProgressAt = Date()
+                    self.clearSingleVoiceNetworkRecovery()
+                } else if Date().timeIntervalSince(lastProgressAt) >= Self.streamStallTimeout {
+                    self.handleStreamStallOrFailure(generation: generation)
+                    return
+                }
+            }
+        }
+    }
+
+    private func handleStreamStallOrFailure(generation: Int) {
+        guard generation == httpPlaybackGeneration, isSpeaking, !isPaused, httpEngine != nil else { return }
+        stopCurrentHTTPPlayback(preserveRetryState: true)
+        scheduleSingleVoiceNetworkRetry(forceBuffered: true, resetConnectionsFirst: true)
+    }
+
+    private func scheduleSingleVoiceNetworkRetry(forceBuffered: Bool, resetConnectionsFirst: Bool) {
+        guard isSpeaking, !isPaused, httpEngine != nil else { return }
+        httpRetryTask?.cancel()
+        let startedAt = httpRetryStartedAt ?? Date()
+        httpRetryStartedAt = startedAt
+        if Date().timeIntervalSince(startedAt) >= Self.maxReconnectDuration {
+            stop()
+            errorMessage = "网络长时间无法连接朗读引擎，已停止朗读，请检查网络或朗读引擎后重试"
+            return
+        }
+        errorMessage = Self.reconnectingMessage
+        let delay = min(Self.retryBaseDelay * pow(2.0, Double(httpRetryAttempt)), Self.retryMaxDelay)
+        httpRetryAttempt += 1
+        let generation = httpPlaybackGeneration
+        if httpNetworkMonitor == nil {
+            let monitor = NetworkRecoveryMonitor()
+            httpNetworkMonitor = monitor
+            monitor.start { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleSingleVoiceNetworkRecovered(forceBuffered: forceBuffered)
+                }
+            }
+        }
+        httpRetryTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  generation == self.httpPlaybackGeneration,
+                  self.isSpeaking,
+                  !self.isPaused,
+                  self.httpEngine != nil else { return }
+            self.httpRetryTask = nil
+            self.playCurrentHTTPSegment(forceBuffered: forceBuffered, resetConnectionsFirst: resetConnectionsFirst)
+        }
+    }
+
+    private func handleSingleVoiceNetworkRecovered(forceBuffered: Bool) {
+        guard httpRetryTask != nil, isSpeaking, !isPaused, httpEngine != nil else { return }
+        httpRetryTask?.cancel()
+        httpRetryTask = nil
+        httpRetryAttempt = 0
+        playCurrentHTTPSegment(forceBuffered: forceBuffered, resetConnectionsFirst: true)
     }
 
     private func startProgressTicker(text: String, range: NSRange, duration: TimeInterval) {
@@ -964,8 +1148,9 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         updateCharacterPosition(position)
     }
 
-    private func incrementalPlayerDidFinish() {
-        stopCurrentHTTPPlayback()
+    private func incrementalPlayerDidFinish(generation: Int) {
+        guard generation == httpPlaybackGeneration else { return }
+        stopCurrentHTTPPlayback(preserveRetryState: false)
         httpSegmentIndex += 1
         if httpSegmentIndex < httpSegments.count { playCurrentHTTPSegment() }
         else { finishNaturally() }
@@ -978,7 +1163,19 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
             guard let self else { return }
             for item in items {
                 guard !Task.isCancelled else { return }
-                _ = try? await self.httpService.audio(engine: engine, text: item.text, speechRate: rate, voice: item.voice)
+                do {
+                    _ = try await self.httpService.audio(
+                        engine: engine,
+                        text: item.text,
+                        speechRate: rate,
+                        voice: item.voice,
+                        resetsConnectionsOnFailure: false
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if NetworkErrorClassifier.isNetworkError(error) { return }
+                }
             }
         }
         httpPrefetchTasks.append(task)

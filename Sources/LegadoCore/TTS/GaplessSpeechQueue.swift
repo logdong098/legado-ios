@@ -198,13 +198,22 @@ public final class AudioEngineClipOutput: SpeechClipOutput {
 public final class GaplessSpeechQueue {
     public typealias Fetch = @Sendable (Int) async throws -> Data
 
+    /// 连续重连超过上限仍未恢复（例如朗读引擎地址失效）。
+    public struct NetworkUnavailableError: LocalizedError, Sendable {
+        public init() {}
+        public var errorDescription: String? { "网络长时间无法连接朗读引擎，已停止朗读，请检查网络或朗读引擎后重试" }
+    }
+
     public var onClipStart: ((Int) -> Void)?
     /// 与 `onClipStart` 同时触发，额外带出该片段的有声时长（不含末尾补的停顿），供边听边看估算句内翻页。
     public var onClipStartWithDuration: ((Int, TimeInterval) -> Void)?
     public var onFinish: (() -> Void)?
     public var onError: ((Error) -> Void)?
+    /// 网络异常进入等待重连状态或恢复播放时触发。
+    public var onWaitingForNetworkChange: ((Bool) -> Void)?
     public private(set) var currentIndex: Int?
     public private(set) var isPaused = false
+    public private(set) var isWaitingForNetwork = false
 
     private let output: SpeechClipOutput
     private let count: Int
@@ -212,11 +221,19 @@ public final class GaplessSpeechQueue {
     private let fetch: Fetch
     private let maxConcurrentFetches: Int
     private let lookahead: Int
+    private let retryBaseDelay: TimeInterval
+    private let retryMaxDelay: TimeInterval
+    private let maxWaitDuration: TimeInterval
+    private var waitingSince: Date?
     private let maxScheduled = 2
     private var playGeneration = 0
     private var fetchGeneration = 0
     private var ready: [Int: DecodedClip] = [:]
-    private var inFlight: Set<Int> = []
+    private var inFlightTasks: [Int: Task<Void, Never>] = [:]
+    private var failedIndices: Set<Int> = []
+    private var retryTask: Task<Void, Never>?
+    private var retryAttempt = 0
+    nonisolated(unsafe) private var networkMonitor: NetworkRecoveryMonitor?
     private var nextFetch = 0
     private var nextSchedule = 0
     private var scheduled: [(index: Int, voicedDuration: TimeInterval)] = []
@@ -228,6 +245,9 @@ public final class GaplessSpeechQueue {
         output: SpeechClipOutput,
         maxConcurrentFetches: Int = 3,
         lookahead: Int = 6,
+        retryBaseDelay: TimeInterval = 1.0,
+        retryMaxDelay: TimeInterval = 15.0,
+        maxWaitDuration: TimeInterval = 120,
         fetch: @escaping Fetch
     ) {
         self.count = count
@@ -235,7 +255,14 @@ public final class GaplessSpeechQueue {
         self.output = output
         self.maxConcurrentFetches = max(maxConcurrentFetches, 1)
         self.lookahead = max(lookahead, 1)
+        self.retryBaseDelay = max(retryBaseDelay, 0)
+        self.retryMaxDelay = max(retryMaxDelay, retryBaseDelay)
+        self.maxWaitDuration = maxWaitDuration
         self.fetch = fetch
+    }
+
+    deinit {
+        networkMonitor?.stop()
     }
 
     /// 片段之间的停顿：同一段落内短一点，换段落长一点。
@@ -250,8 +277,8 @@ public final class GaplessSpeechQueue {
         output.stop()
         playGeneration += 1
         fetchGeneration += 1
+        cancelFetchAndRetryState(notifyWaitingReset: true)
         ready = [:]
-        inFlight = []
         scheduled = []
         currentIndex = nil
         isPaused = false
@@ -274,80 +301,204 @@ public final class GaplessSpeechQueue {
     public func pause() {
         isPaused = true
         output.pause()
+        retryTask?.cancel()
+        retryTask = nil
+        waitingSince = nil
+        stopNetworkMonitor()
+        setWaitingForNetwork(false)
     }
 
     public func resume() {
         isPaused = false
-        do { try output.play() } catch { onError?(error) }
+        do {
+            try output.play()
+        } catch {
+            onError?(error)
+            return
+        }
+        if let firstFailed = failedIndices.min() {
+            retryAttempt = 0
+            nextFetch = min(nextFetch, firstFailed)
+        }
+        scheduleReady()
+        pump()
     }
 
     public func stop() {
         playGeneration += 1
         fetchGeneration += 1
+        cancelFetchAndRetryState(notifyWaitingReset: true)
         output.stop()
         ready = [:]
-        inFlight = []
         scheduled = []
         currentIndex = nil
+        isPaused = false
     }
 
     /// 还没排进播放器的片段重新合成（例如大模型改了说话人、音色变了）。
     public func invalidateUnscheduled() {
         fetchGeneration += 1
+        cancelFetchAndRetryState(notifyWaitingReset: true)
         ready = [:]
-        inFlight = []
         nextFetch = nextSchedule
         pump()
     }
 
+    /// 网络恢复时立刻打断退避等待并重试失败片段。
+    public func notifyNetworkRecovered() {
+        guard !isPaused, retryTask != nil else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        retryAttempt = 0
+        if let firstFailed = failedIndices.min() {
+            nextFetch = min(nextFetch, firstFailed)
+        }
+        pump()
+    }
+
+    private func cancelInFlightTasks() {
+        for task in inFlightTasks.values {
+            task.cancel()
+        }
+        inFlightTasks.removeAll()
+    }
+
+    private func cancelFetchAndRetryState(notifyWaitingReset: Bool) {
+        cancelInFlightTasks()
+        retryTask?.cancel()
+        retryTask = nil
+        failedIndices.removeAll()
+        retryAttempt = 0
+        waitingSince = nil
+        stopNetworkMonitor()
+        if notifyWaitingReset {
+            setWaitingForNetwork(false)
+        } else {
+            isWaitingForNetwork = false
+        }
+    }
+
+    private func clearNetworkRecoveryState() {
+        retryTask?.cancel()
+        retryTask = nil
+        retryAttempt = 0
+        waitingSince = nil
+        stopNetworkMonitor()
+        setWaitingForNetwork(false)
+    }
+
+    private func setWaitingForNetwork(_ waiting: Bool) {
+        guard isWaitingForNetwork != waiting else { return }
+        isWaitingForNetwork = waiting
+        onWaitingForNetworkChange?(waiting)
+    }
+
+    private func startNetworkMonitorIfNeeded() {
+        guard networkMonitor == nil else { return }
+        let monitor = NetworkRecoveryMonitor()
+        networkMonitor = monitor
+        monitor.start { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.notifyNetworkRecovered()
+            }
+        }
+    }
+
+    private func stopNetworkMonitor() {
+        networkMonitor?.stop()
+        networkMonitor = nil
+    }
+
     private func pump() {
-        while inFlight.count < maxConcurrentFetches, nextFetch < count, nextFetch < nextSchedule + lookahead {
+        guard !isPaused, retryTask == nil else { return }
+        while inFlightTasks.count < maxConcurrentFetches, nextFetch < count, nextFetch < nextSchedule + lookahead {
             let index = nextFetch
             nextFetch += 1
-            guard ready[index] == nil else { continue }
-            inFlight.insert(index)
+            guard index >= nextSchedule, ready[index] == nil, inFlightTasks[index] == nil else { continue }
             let generation = fetchGeneration
             let pause = pauses.indices.contains(index) ? pauses[index] : 0.2
             let fetch = fetch
-            Task { [weak self] in
+            let task = Task { [weak self] in
                 let result = await Self.load(index: index, pause: pause, fetch: fetch)
                 self?.fetchFinished(index: index, generation: generation, result: result)
             }
+            inFlightTasks[index] = task
         }
     }
 
     private nonisolated static func load(index: Int, pause: TimeInterval, fetch: Fetch) async -> Result<DecodedClip, Error> {
-        var lastError: Error = CancellationError()
-        for _ in 0..<2 {
-            do {
-                let data = try await fetch(index)
-                let buffer = try await Task.detached(priority: .userInitiated) {
-                    let prepared = try SpeechAudioProcessor.prepare(data, trailingPause: pause)
-                    let totalDuration = Double(prepared.frameLength) / SpeechAudioProcessor.outputFormat.sampleRate
-                    let voicedDuration = max(totalDuration - max(pause, 0), 0.05)
-                    return DecodedClip(buffer: prepared, voicedDuration: voicedDuration)
-                }.value
-                return .success(buffer)
-            } catch is CancellationError {
-                return .failure(CancellationError())
-            } catch {
-                lastError = error
-            }
+        do {
+            try Task.checkCancellation()
+            let data = try await fetch(index)
+            try Task.checkCancellation()
+            let buffer = try await Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                let prepared = try SpeechAudioProcessor.prepare(data, trailingPause: pause)
+                let totalDuration = Double(prepared.frameLength) / SpeechAudioProcessor.outputFormat.sampleRate
+                let voicedDuration = max(totalDuration - max(pause, 0), 0.05)
+                return DecodedClip(buffer: prepared, voicedDuration: voicedDuration)
+            }.value
+            return .success(buffer)
+        } catch is CancellationError {
+            return .failure(CancellationError())
+        } catch {
+            return .failure(error)
         }
-        return .failure(lastError)
     }
 
     private func fetchFinished(index: Int, generation: Int, result: Result<DecodedClip, Error>) {
         guard generation == fetchGeneration else { return }
-        inFlight.remove(index)
+        inFlightTasks.removeValue(forKey: index)
         switch result {
         case let .success(clip):
+            failedIndices.remove(index)
+            if failedIndices.isEmpty {
+                clearNetworkRecoveryState()
+            }
             ready[index] = clip
             scheduleReady()
             pump()
         case let .failure(error):
             if error is CancellationError { return }
-            onError?(error)
+            if NetworkErrorClassifier.isNetworkError(error) || NetworkErrorClassifier.isSessionResetCancellation(error) {
+                handleNetworkFailure(for: index, generation: generation)
+            } else {
+                cancelFetchAndRetryState(notifyWaitingReset: false)
+                onError?(error)
+            }
+        }
+    }
+
+    private func handleNetworkFailure(for index: Int, generation: Int) {
+        failedIndices.insert(index)
+        nextFetch = min(nextFetch, index)
+        guard !isPaused else { return }
+        let since = waitingSince ?? Date()
+        waitingSince = since
+        if Date().timeIntervalSince(since) >= maxWaitDuration {
+            cancelFetchAndRetryState(notifyWaitingReset: false)
+            onError?(NetworkUnavailableError())
+            return
+        }
+        setWaitingForNetwork(true)
+        startNetworkMonitorIfNeeded()
+        guard retryTask == nil else { return }
+        let delay = min(retryBaseDelay * pow(2.0, Double(retryAttempt)), retryMaxDelay)
+        retryAttempt += 1
+        retryTask = Task { [weak self] in
+            if delay > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled, generation == self.fetchGeneration, !self.isPaused else { return }
+            self.retryTask = nil
+            if let firstFailed = self.failedIndices.min() {
+                self.nextFetch = min(self.nextFetch, firstFailed)
+            }
+            self.pump()
         }
     }
 

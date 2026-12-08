@@ -403,7 +403,7 @@ struct SourceNetworkPolicyTests {
             headers: ["Content-Type": "application/json"],
             finalURL: url
         )
-        let transport = RecordingPolicyTransport(results: Array(repeating: .success(response), count: 6))
+        let transport = RecordingPolicyTransport(results: [.success(response)])
         let engine = HttpTTS(id: 10, name: "错误", url: url.absoluteString)
         let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
 
@@ -414,7 +414,75 @@ struct SourceNetworkPolicyTests {
                 cache: cache
             ).audio(engine: engine, text: "测试", speechRate: 5)
         }
-        #expect(await transport.requests().count == 6)
+        #expect(await transport.requests().count == 1)
+    }
+
+    @Test func httpTTSResetsConnectionsAndCapsRetriesOnNetworkError() async throws {
+        let url = try #require(URL(string: "https://tts.example/flaky"))
+        let transport = ResettableRecordingTransport(results: [
+            .failure(URLError(.timedOut)),
+            .failure(URLError(.networkConnectionLost)),
+            .failure(URLError(.notConnectedToInternet)),
+            .failure(URLError(.cannotConnectToHost))
+        ])
+        let engine = HttpTTS(id: 13, name: "断网测试", url: url.absoluteString)
+        let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        let service = HttpTTSService(
+            networkPolicy: .init(),
+            transport: transport,
+            cache: cache,
+            retryDelays: [0.005, 0.005]
+        )
+
+        await #expect(throws: URLError.self) {
+            _ = try await service.audio(engine: engine, text: "测试", speechRate: 5)
+        }
+        let requests = await transport.requests()
+        #expect(requests.count == HttpTTSService.defaultMaxAttempts)
+        #expect(requests.allSatisfy { $0.timeoutInterval == HttpTTSService.defaultRequestTimeout })
+        #expect(await transport.resetCount() == HttpTTSService.defaultMaxAttempts)
+    }
+
+    @Test func httpTTSPrefetchDoesNotResetConnections() async throws {
+        let url = try #require(URL(string: "https://tts.example/prefetch"))
+        let transport = ResettableRecordingTransport(results: [
+            .failure(URLError(.timedOut)),
+            .failure(URLError(.timedOut)),
+            .failure(URLError(.timedOut))
+        ])
+        let engine = HttpTTS(id: 15, name: "预取", url: url.absoluteString)
+        let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        let service = HttpTTSService(
+            networkPolicy: .init(),
+            transport: transport,
+            cache: cache,
+            retryDelays: [0.005, 0.005]
+        )
+
+        await #expect(throws: URLError.self) {
+            _ = try await service.audio(engine: engine, text: "预取", speechRate: 5, resetsConnectionsOnFailure: false)
+        }
+        #expect(await transport.resetCount() == 0)
+    }
+
+    @Test func httpTTSEnforcesOverallTotalTimeoutAndResetsConnections() async throws {
+        let url = try #require(URL(string: "https://tts.example/slow"))
+        let transport = HangingResettableTransport(delayNanoseconds: 2_000_000_000)
+        let engine = HttpTTS(id: 14, name: "慢响应", url: url.absoluteString)
+        let cache = HttpTTSAudioCache(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        let service = HttpTTSService(
+            networkPolicy: .init(),
+            transport: transport,
+            cache: cache,
+            requestTimeout: 15,
+            totalTimeout: 0.08,
+            retryDelays: [0.005]
+        )
+
+        await #expect(throws: URLError.self) {
+            _ = try await service.audio(engine: engine, text: "慢测试", speechRate: 5)
+        }
+        #expect(await transport.resetCount() >= 1)
     }
 
     @Test func httpTTSRebuildsRequestWhenLoginCheckInitializesURL() async throws {
@@ -462,6 +530,45 @@ private actor RecordingPolicyTransport: HTTPTransport {
     }
 
     func requests() -> [URLRequest] { recorded }
+}
+
+private actor ResettableRecordingTransport: ConnectionResettableHTTPTransport {
+    private var results: [Result<HTTPResponse, any Error>]
+    private var recorded: [URLRequest] = []
+    private var resets = 0
+
+    init(results: [Result<HTTPResponse, any Error>]) { self.results = results }
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        recorded.append(request)
+        guard !results.isEmpty else { throw URLError(.badServerResponse) }
+        return try results.removeFirst().get()
+    }
+
+    func resetConnections() {
+        resets += 1
+    }
+
+    func requests() -> [URLRequest] { recorded }
+    func resetCount() -> Int { resets }
+}
+
+private actor HangingResettableTransport: ConnectionResettableHTTPTransport {
+    private let delayNanoseconds: UInt64
+    private var resets = 0
+
+    init(delayNanoseconds: UInt64) { self.delayNanoseconds = delayNanoseconds }
+
+    func data(for request: URLRequest) async throws -> HTTPResponse {
+        try await Task.sleep(nanoseconds: delayNanoseconds)
+        return HTTPResponse(data: Data([0x49, 0x44, 0x33]), statusCode: 200, headers: ["Content-Type": "audio/mpeg"], finalURL: request.url!)
+    }
+
+    func resetConnections() {
+        resets += 1
+    }
+
+    func resetCount() -> Int { resets }
 }
 
 private actor RecordingStreamingTransport: StreamingHTTPTransport {

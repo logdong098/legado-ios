@@ -102,31 +102,101 @@ public actor HttpTTSAudioCache {
 }
 
 public actor HttpTTSService {
+    /// TTS 专用空闲超时与单片段总时限（独立于书源/正文请求的超时设置）。
+    public static let defaultRequestTimeout: TimeInterval = 15
+    public static let defaultTotalTimeout: TimeInterval = 45
+    public static let defaultMaxAttempts = 3
+    public static let defaultRetryDelays: [TimeInterval] = [0.5, 1.5]
+
+    private struct OverallTimeoutError: Error {}
+
     private let urlBuilder: LegadoURLBuilder
     private let networkPolicy: SourceNetworkPolicy
     private let transport: any HTTPTransport
     private let cache: HttpTTSAudioCache
+    private let requestTimeout: TimeInterval
+    private let totalTimeout: TimeInterval
+    private let maxAttempts: Int
+    private let retryDelays: [TimeInterval]
+    /// 每重建一次连接加 1。请求开始时记下它，失败时只有连接没被别人重建过才重建，
+    /// 避免几个并发请求同时超时后互相把对方刚建好的新连接再掐掉。
+    private var connectionEpoch = 0
 
     public init(
         urlBuilder: LegadoURLBuilder = .init(),
         networkPolicy: SourceNetworkPolicy = .shared,
         transport: any HTTPTransport = URLSessionHTTPTransport(),
-        cache: HttpTTSAudioCache = .shared
+        cache: HttpTTSAudioCache = .shared,
+        requestTimeout: TimeInterval = HttpTTSService.defaultRequestTimeout,
+        totalTimeout: TimeInterval = HttpTTSService.defaultTotalTimeout,
+        maxAttempts: Int = HttpTTSService.defaultMaxAttempts,
+        retryDelays: [TimeInterval] = HttpTTSService.defaultRetryDelays
     ) {
         self.urlBuilder = urlBuilder
         self.networkPolicy = networkPolicy
         self.transport = transport
         self.cache = cache
+        self.requestTimeout = requestTimeout
+        self.totalTimeout = totalTimeout
+        self.maxAttempts = max(maxAttempts, 1)
+        self.retryDelays = retryDelays
     }
 
-    public func audio(engine: HttpTTS, text: String, speechRate: Int, voice: String = "") async throws -> HttpTTSAudio {
+    /// 无条件重建连接（例如流式播放卡死、网络恢复后主动换新连接）。
+    public func resetConnections() async {
+        connectionEpoch += 1
+        if let resettable = transport as? any ConnectionResettableHTTPTransport {
+            await resettable.resetConnections()
+        }
+    }
+
+    /// 仅当请求开始以来连接还没被重建过时才重建。
+    private func resetConnections(ifStillAt epoch: Int) async {
+        guard epoch == connectionEpoch else { return }
+        await resetConnections()
+    }
+
+    /// - Parameter resetsConnectionsOnFailure: 后台预取传 false，失败时不重建连接，免得打断正在播放的请求。
+    public func audio(
+        engine: HttpTTS,
+        text: String,
+        speechRate: Int,
+        voice: String = "",
+        resetsConnectionsOnFailure: Bool = true
+    ) async throws -> HttpTTSAudio {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw HttpTTSServiceError.emptyText }
-        let source = engine.bookSourceAdapter
         let cacheKey = Self.cacheKey(engine: engine, text: text, speechRate: speechRate, voice: voice)
         if let data = await cache.data(for: cacheKey) {
             return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
         }
+        let startEpoch = connectionEpoch
+        do {
+            return try await Self.withTimeout(totalTimeout) {
+                try await self.fetchAudioWithRetries(
+                    engine: engine,
+                    text: text,
+                    speechRate: speechRate,
+                    voice: voice,
+                    cacheKey: cacheKey,
+                    resetsConnectionsOnFailure: resetsConnectionsOnFailure
+                )
+            }
+        } catch is OverallTimeoutError {
+            if resetsConnectionsOnFailure { await resetConnections(ifStillAt: startEpoch) }
+            throw URLError(.timedOut)
+        }
+    }
+
+    private func fetchAudioWithRetries(
+        engine: HttpTTS,
+        text: String,
+        speechRate: Int,
+        voice: String,
+        cacheKey: String,
+        resetsConnectionsOnFailure: Bool
+    ) async throws -> HttpTTSAudio {
+        let source = engine.bookSourceAdapter
         let context = URLTemplateContext(
             key: text,
             variables: [
@@ -137,8 +207,9 @@ public actor HttpTTSService {
             source: source
         )
         var lastError: Error = HttpTTSServiceError.emptyText
-        for attempt in 0..<6 {
+        for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
+            let attemptEpoch = connectionEpoch
             do {
                 let prepared = try urlBuilder.prepare(
                     engine.url,
@@ -149,7 +220,7 @@ public actor HttpTTSService {
                     prepared,
                     source: source,
                     transport: transport,
-                    timeout: 300
+                    timeout: requestTimeout
                 )
                 if try evaluateLoginCheckIfNeeded(engine: engine, source: source, response: response) {
                     let rebuilt = try urlBuilder.prepare(
@@ -161,7 +232,7 @@ public actor HttpTTSService {
                         rebuilt,
                         source: source,
                         transport: transport,
-                        timeout: 300
+                        timeout: requestTimeout
                     )
                 }
                 let contentType = response.headers.first {
@@ -172,6 +243,10 @@ public actor HttpTTSService {
                 return .init(data: response.data, contentType: contentType, finalURL: response.finalURL)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as HttpTTSServiceError {
+                throw error
+            } catch let error as RuleEngineError {
+                throw error
             } catch HTTPClientError.statusResponse(let response) {
                 if try evaluateLoginCheckIfNeeded(engine: engine, source: source, response: response) {
                     let rebuilt = try urlBuilder.prepare(
@@ -183,7 +258,7 @@ public actor HttpTTSService {
                         rebuilt,
                         source: source,
                         transport: transport,
-                        timeout: 300
+                        timeout: requestTimeout
                     )
                     let contentType = Self.contentType(from: recovered.headers)
                     try validateContentType(engine: engine, response: recovered, contentType: contentType)
@@ -191,12 +266,22 @@ public actor HttpTTSService {
                     return .init(data: recovered.data, contentType: contentType, finalURL: recovered.finalURL)
                 }
                 lastError = HTTPClientError.statusResponse(response)
-                if attempt == 5 { throw lastError }
-            } catch let error as RuleEngineError {
-                throw error
+                if attempt + 1 >= maxAttempts { throw lastError }
+                try await sleepRetryBackoff(attempt: attempt)
             } catch {
+                if Task.isCancelled { throw CancellationError() }
                 lastError = error
-                if attempt == 5 { throw error }
+                if NetworkErrorClassifier.isNetworkError(error) {
+                    if resetsConnectionsOnFailure { await resetConnections(ifStillAt: attemptEpoch) }
+                    if attempt + 1 >= maxAttempts { throw error }
+                    try await sleepRetryBackoff(attempt: attempt)
+                } else if NetworkErrorClassifier.isSessionResetCancellation(error) {
+                    // 并发请求中其他片段已重建连接导致本次任务被动取消，直接退避后走新连接重试。
+                    if attempt + 1 >= maxAttempts { throw error }
+                    try await sleepRetryBackoff(attempt: attempt)
+                } else {
+                    throw error
+                }
             }
         }
         throw lastError
@@ -234,12 +319,28 @@ public actor HttpTTSService {
             let value = try await audio(engine: engine, text: text, speechRate: speechRate, voice: voice)
             return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
         }
-        let response = try await networkPolicy.executeStream(
-            prepared,
-            source: source,
-            transport: streamingTransport,
-            timeout: 300
-        )
+        let response: HTTPStreamResponse
+        let streamEpoch = connectionEpoch
+        do {
+            let policy = networkPolicy
+            let timeout = requestTimeout
+            response = try await Self.withTimeout(timeout) {
+                try await policy.executeStream(
+                    prepared,
+                    source: source,
+                    transport: streamingTransport,
+                    timeout: timeout
+                )
+            }
+        } catch is OverallTimeoutError {
+            await resetConnections(ifStillAt: streamEpoch)
+            throw URLError(.timedOut)
+        } catch {
+            if !Task.isCancelled, NetworkErrorClassifier.isNetworkError(error) {
+                await resetConnections(ifStillAt: streamEpoch)
+            }
+            throw error
+        }
         let contentType = Self.contentType(from: response.headers)
         try validateStreamContentType(engine: engine, contentType: contentType)
         let upstream = response.chunks
@@ -259,6 +360,9 @@ public actor HttpTTSService {
                     await cache.store(complete, for: cacheKey)
                     continuation.finish()
                 } catch {
+                    if !Task.isCancelled, NetworkErrorClassifier.isNetworkError(error) {
+                        await self.resetConnections(ifStillAt: streamEpoch)
+                    }
                     continuation.finish(throwing: error)
                 }
             }
@@ -271,6 +375,39 @@ public actor HttpTTSService {
             chunks: cachedChunks,
             isIncremental: true
         )
+    }
+
+    private func sleepRetryBackoff(attempt: Int) async throws {
+        guard !retryDelays.isEmpty else { return }
+        let delay = retryDelays[min(attempt, retryDelays.count - 1)]
+        guard delay > 0 else { return }
+        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+    }
+
+    private static func withTimeout<T: Sendable>(
+        _ seconds: TimeInterval,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        guard seconds > 0 else { return try await operation() }
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                try await operation()
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw OverallTimeoutError()
+            }
+            do {
+                guard let value = try await group.next() else {
+                    throw OverallTimeoutError()
+                }
+                group.cancelAll()
+                return value
+            } catch {
+                group.cancelAll()
+                throw error
+            }
+        }
     }
 
     private static func cacheKey(engine: HttpTTS, text: String, speechRate: Int, voice: String) -> String {

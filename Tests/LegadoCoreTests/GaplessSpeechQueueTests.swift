@@ -51,8 +51,9 @@ private func makeWAV(leadingSilence: Double, tone: Double, trailingSilence: Doub
 }
 
 @MainActor
-private func waitUntil(_ condition: @MainActor () -> Bool) async {
-    for _ in 0..<400 where !condition() {
+private func waitUntil(_ condition: @MainActor () async -> Bool) async {
+    for _ in 0..<400 {
+        if await condition() { return }
         try? await Task.sleep(nanoseconds: 5_000_000)
     }
 }
@@ -135,20 +136,125 @@ struct GaplessSpeechQueueTests {
         #expect(queue.currentIndex == 2)
     }
 
-    @Test @MainActor func reportsFetchFailureAfterRetry() async throws {
+    @Test @MainActor func retriesNetworkErrorsAndResumesPlayback() async throws {
+        let clip = makeWAV(leadingSilence: 0, tone: 0.1, trailingSilence: 0)
         let output = FakeClipOutput()
-        let attempts = RequestLog()
-        let queue = GaplessSpeechQueue(count: 1, pauses: [], output: output) { index in
-            await attempts.append(index)
-            throw URLError(.timedOut)
+        let state = FlakyFetchState(failCount: 2)
+        let queue = GaplessSpeechQueue(
+            count: 2,
+            pauses: [0.05, 0.05],
+            output: output,
+            maxConcurrentFetches: 1,
+            lookahead: 2,
+            retryBaseDelay: 0.01,
+            retryMaxDelay: 0.02
+        ) { index in
+            if index == 0, await state.consumeFailure() {
+                throw URLError(.networkConnectionLost)
+            }
+            return clip
+        }
+        var started: [Int] = []
+        var waitingStates: [Bool] = []
+        var errorReported: Error?
+        var finished = false
+        queue.onClipStart = { started.append($0) }
+        queue.onWaitingForNetworkChange = { waitingStates.append($0) }
+        queue.onError = { errorReported = $0 }
+        queue.onFinish = { finished = true }
+
+        queue.start(from: 0)
+        await waitUntil { !output.completions.isEmpty }
+        #expect(errorReported == nil)
+        #expect(waitingStates == [true, false])
+        #expect(!queue.isWaitingForNetwork)
+        #expect(started == [0])
+
+        output.finishNext()
+        await waitUntil { !output.completions.isEmpty }
+        output.finishNext()
+        #expect(started == [0, 1])
+        #expect(finished)
+    }
+
+    @Test @MainActor func stopCancelsInFlightFetch() async throws {
+        let output = FakeClipOutput()
+        let tracker = CancellationTracker()
+        let queue = GaplessSpeechQueue(count: 2, pauses: [], output: output) { _ in
+            await tracker.markStarted()
+            do {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return Data()
+            } catch is CancellationError {
+                await tracker.markCancelled()
+                throw CancellationError()
+            }
+        }
+        var errorReported: Error?
+        queue.onError = { errorReported = $0 }
+
+        queue.start(from: 0)
+        await waitUntil { await tracker.startedCount > 0 }
+        queue.stop()
+        await waitUntil { await tracker.cancelledCount > 0 }
+
+        let cancelled = await tracker.cancelledCount
+        let started = await tracker.startedCount
+        #expect(cancelled == started)
+        #expect(errorReported == nil)
+    }
+
+    @Test @MainActor func givesUpAfterMaxWaitDuration() async throws {
+        let output = FakeClipOutput()
+        let queue = GaplessSpeechQueue(
+            count: 1,
+            pauses: [],
+            output: output,
+            retryBaseDelay: 0.01,
+            retryMaxDelay: 0.01,
+            maxWaitDuration: 0
+        ) { _ in
+            throw URLError(.cannotFindHost)
         }
         var failure: Error?
         queue.onError = { failure = $0 }
         queue.start(from: 0)
         await waitUntil { failure != nil }
-        #expect(failure is URLError)
-        #expect(await attempts.values == [0, 0])
+        #expect(failure is GaplessSpeechQueue.NetworkUnavailableError)
+        #expect(!queue.isWaitingForNetwork)
     }
+
+    @Test @MainActor func reportsNonNetworkFetchFailureThroughOnError() async throws {
+        let output = FakeClipOutput()
+        let attempts = RequestLog()
+        let queue = GaplessSpeechQueue(count: 1, pauses: [], output: output) { index in
+            await attempts.append(index)
+            throw HttpTTSServiceError.textResponse(contentType: "application/json", body: "额度不足")
+        }
+        var failure: Error?
+        queue.onError = { failure = $0 }
+        queue.start(from: 0)
+        await waitUntil { failure != nil }
+        #expect(failure is HttpTTSServiceError)
+        #expect(await attempts.values == [0])
+    }
+}
+
+private actor FlakyFetchState {
+    private var remainingFailures: Int
+    init(failCount: Int) { self.remainingFailures = failCount }
+    func consumeFailure() -> Bool {
+        guard remainingFailures > 0 else { return false }
+        remainingFailures -= 1
+        return true
+    }
+}
+
+private actor CancellationTracker {
+    var startedCount = 0
+    var cancelledCount = 0
+    func markStarted() { startedCount += 1 }
+    func markCancelled() { cancelledCount += 1 }
 }
 
 private actor RequestLog {
