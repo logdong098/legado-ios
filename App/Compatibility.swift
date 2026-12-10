@@ -410,7 +410,7 @@ extension View {
             scrollContentBackground(.hidden)
         } else {
             background(ReadingUIKitConfiguration { controller in
-                func clearTables(in view: UIView) {
+                @MainActor func clearTables(in view: UIView) {
                     if let table = view as? UITableView { table.backgroundColor = .clear }
                     for child in view.subviews { clearTables(in: child) }
                 }
@@ -517,15 +517,15 @@ extension View {
 }
 
 private struct ReadingUIKitConfiguration: UIViewControllerRepresentable {
-    let configure: (UIViewController) -> Void
+    let configure: @MainActor (UIViewController) -> Void
 
     func makeUIViewController(context: Context) -> Controller { Controller(configure: configure) }
     func updateUIViewController(_ controller: Controller, context: Context) { controller.configure = configure }
 
     final class Controller: UIViewController {
-        var configure: (UIViewController) -> Void
+        var configure: @MainActor (UIViewController) -> Void
 
-        init(configure: @escaping (UIViewController) -> Void) {
+        init(configure: @escaping @MainActor (UIViewController) -> Void) {
             self.configure = configure
             super.init(nibName: nil, bundle: nil)
         }
