@@ -93,15 +93,30 @@ private struct TxtHeadingMatch {
 public struct LocalBookService: Sendable {
     public var maximumFileSize: Int64
     public var tocRules: [TxtTocRule]
+    public var localDirectory: URL?
     private var loadsLiveTocRules = false
 
-    public init(maximumFileSize: Int64 = .max, tocRules: [TxtTocRule] = []) {
+    public init(maximumFileSize: Int64 = .max, tocRules: [TxtTocRule] = [], localDirectory: URL? = nil) {
         self.maximumFileSize = maximumFileSize
         self.tocRules = tocRules.filter(\.enable).sorted { $0.serialNumber < $1.serialNumber }
+        self.localDirectory = localDirectory.map(LocalFileService.canonicalFileURL)
     }
 
-    public static func live() -> LocalBookService {
-        LocalBookService(tocRules: TxtTocRuleDefaults.load())
+    public static func live(localDirectory: URL? = nil) -> LocalBookService {
+        LocalBookService(tocRules: TxtTocRuleDefaults.load(), localDirectory: localDirectory)
+    }
+
+    public func resolveFileURL(for book: Book) -> URL? {
+        if let url = URL(string: book.bookUrl), url.isFileURL,
+           FileManager.default.fileExists(atPath: url.path) {
+            return LocalFileService.canonicalFileURL(url)
+        }
+        if book.bookUrl.hasPrefix("/"), FileManager.default.fileExists(atPath: book.bookUrl) {
+            return LocalFileService.canonicalFileURL(URL(fileURLWithPath: book.bookUrl))
+        }
+        guard book.origin == "local" else { return nil }
+        let directory = localDirectory ?? LocalFileService.defaultDirectory()
+        return LocalFileService.locateManagedFile(for: book, in: directory)
     }
 
     public func importTextFile(at sourceURL: URL, into directory: URL) throws -> LocalBookImportReport {
@@ -133,7 +148,8 @@ public struct LocalBookService: Sendable {
         let decoded = try decode(Data(data.prefix(512_000)))
 
         let name = sourceURL.deletingPathExtension().lastPathComponent
-        var book = Book(bookUrl: destination.absoluteString, name: name, origin: "local")
+        let canonicalDestination = LocalFileService.canonicalFileURL(destination)
+        var book = Book(bookUrl: canonicalDestination.absoluteString, name: name, origin: "local")
         book.originName = sourceURL.lastPathComponent
         book.charset = decoded.charset
         book.canUpdate = false
@@ -201,8 +217,7 @@ public struct LocalBookService: Sendable {
     }
 
     public func loadContent(book: Book, chapter: BookChapter) throws -> ChapterContentReport {
-        guard let url = URL(string: book.bookUrl), url.isFileURL,
-              FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
+        guard let url = resolveFileURL(for: book) else { throw LocalBookError.missingFile }
         let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let start = max(Int(chapter.start ?? 0), 0)
         let end = min(Int(chapter.end ?? Int64(fileSize)), fileSize)
@@ -229,8 +244,7 @@ public struct LocalBookService: Sendable {
     }
 
     private func read(_ book: Book) throws -> (charset: String, encoding: String.Encoding, bomLength: Int, data: Data) {
-        guard let url = URL(string: book.bookUrl), url.isFileURL,
-              FileManager.default.fileExists(atPath: url.path) else { throw LocalBookError.missingFile }
+        guard let url = resolveFileURL(for: book) else { throw LocalBookError.missingFile }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         if let charset = book.charset, let encoding = encoding(named: charset) {
             return (charset, encoding, bomLength(in: data, encoding: encoding), data)

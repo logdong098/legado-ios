@@ -106,4 +106,22 @@ struct LocalFileServiceTests {
         await #expect(throws: LocalFileError.emptyCache) { try await exporter.cachedBook(book, chapters: [chapter]) }
         #expect(try FileManager.default.contentsOfDirectory(atPath: exports.path).isEmpty)
     }
+
+    @Test func listReturnsCanonicalURLMatchingImportedFileAndPrivatePrefixValidates() async throws {
+        let root = try root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("规范路径.txt")
+        try "第一章\n正文".write(to: source, atomically: true, encoding: .utf8)
+        let directory = root.appendingPathComponent("books", isDirectory: true)
+        let service = LocalFileService(directory: directory)
+        let imported = try await service.importFile(from: source)
+        let listed = try await service.list()
+        #expect(listed.count == 1)
+        #expect(listed[0].url == imported)
+        #expect(listed[0].url.absoluteString == imported.absoluteString)
+
+        let privateAlias = URL(fileURLWithPath: imported.path.hasPrefix("/private/") ? imported.path : "/private" + imported.path)
+        let renamed = try await service.rename(privateAlias, to: "规范路径2")
+        #expect(renamed.lastPathComponent == "规范路径2.txt")
+    }
 }

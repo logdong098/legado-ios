@@ -223,4 +223,26 @@ struct LocalBookServiceTests {
         #expect(report.chapters.last?.title.hasPrefix("第一章|") == true)
         #expect(report.chapters.last?.title.hasSuffix("|第二章") == true)
     }
+
+    @Test func resolvesRelocatedLocalFileWhenStoredContainerUUIDChanges() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let currentDirectory = root.appending(path: "NEW-UUID/LocalBooks", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: currentDirectory, withIntermediateDirectories: true)
+
+        let filename = "迁移测试.txt"
+        let currentFile = currentDirectory.appending(path: filename)
+        try Data("第一章 相遇\n这是迁移后的第一章正文\n第二章 远行\n这是第二章正文".utf8).write(to: currentFile)
+
+        let staleURL = root.appending(path: "OLD-UUID/LocalBooks/\(filename)")
+        var staleBook = Book(bookUrl: staleURL.absoluteString, name: "迁移测试", origin: "local")
+        staleBook.originName = filename
+
+        let service = LocalBookService(localDirectory: currentDirectory)
+        let chapterReport = try service.loadChapters(book: staleBook)
+        #expect(chapterReport.chapters.map(\.title) == ["第一章 相遇", "第二章 远行"])
+
+        let contentReport = try service.loadContent(book: staleBook, chapter: chapterReport.chapters[0])
+        #expect(contentReport.content == "　　这是迁移后的第一章正文\n")
+    }
 }

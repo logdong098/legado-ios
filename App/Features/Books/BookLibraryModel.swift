@@ -43,7 +43,7 @@ final class BookLibraryModel: ObservableObject {
     private let repository: any BookRepository
     private let localDirectory: URL
     let localFiles: LocalFileService
-    private let localService = LocalBookService.live()
+    private let localService: LocalBookService
     private let updateCoordinator: BookUpdateCoordinator
     private let chapterRepository: any BookChapterRepository
     private let groupRepository: any BookGroupRepository
@@ -61,8 +61,12 @@ final class BookLibraryModel: ObservableObject {
         groupRepository: any BookGroupRepository = InMemoryBookGroupRepository()
     ) {
         self.repository = repository
-        self.localDirectory = localDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("LegadoLocalBooks")
-        localFiles = LocalFileService(directory: self.localDirectory)
+        let resolvedDirectory = LocalFileService.canonicalFileURL(
+            localDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("LegadoLocalBooks")
+        )
+        self.localDirectory = resolvedDirectory
+        localFiles = LocalFileService(directory: resolvedDirectory)
+        localService = LocalBookService.live(localDirectory: resolvedDirectory)
         self.updateCoordinator = updateCoordinator
         self.chapterRepository = chapterRepository
         self.groupRepository = groupRepository
@@ -112,9 +116,124 @@ final class BookLibraryModel: ObservableObject {
                 groups = [.init(groupId: BookGroup.idAll, groupName: "全部", order: 0)]
                 try await persistGroups()
             }
+            await reconcileLocalBooks()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    func localBook(for fileURL: URL) -> Book? {
+        books.first { $0.origin == "local" && matchesLocalBookURL($0.bookUrl, fileURL) }
+    }
+
+    func missingLocalBooks(availableFiles: [LocalFileEntry]) -> [Book] {
+        books.filter { book in
+            guard book.origin == "local" else { return false }
+            return !availableFiles.contains { matchesLocalBookURL(book.bookUrl, $0.url) }
+        }
+    }
+
+    func reconcileLocalBooks() async {
+        guard let entries = try? await localFiles.list(), !entries.isEmpty else { return }
+        var changed = false
+        var updated: [Book] = []
+        var migrations: [(oldURL: String, newURL: String)] = []
+
+        for var book in books {
+            guard book.origin == "local" else {
+                updated.append(book)
+                continue
+            }
+            let targetURL = relocatedLocalURL(for: book, entries: entries)
+            if let targetURL, targetURL.absoluteString != book.bookUrl {
+                let oldURL = book.bookUrl
+                book.bookUrl = targetURL.absoluteString
+                if book.originName.isEmpty { book.originName = targetURL.lastPathComponent }
+                migrations.append((oldURL, book.bookUrl))
+                changed = true
+            }
+            if let existingIndex = updated.firstIndex(where: { $0.bookUrl == book.bookUrl }) {
+                updated[existingIndex] = mergeDuplicateLocalBook(updated[existingIndex], with: book)
+                changed = true
+            } else {
+                updated.append(book)
+            }
+        }
+
+        guard changed else { return }
+        guard await persist(updated) else { return }
+
+        var pendingChanged = false
+        let multiVoiceStore = MultiVoiceStore()
+        for (oldURL, newURL) in migrations where oldURL != newURL {
+            if let oldProgress = pendingProgress.removeValue(forKey: oldURL) {
+                if let existing = pendingProgress[newURL] {
+                    if oldProgress.durChapterTime > existing.durChapterTime {
+                        pendingProgress[newURL] = oldProgress
+                    }
+                } else {
+                    pendingProgress[newURL] = oldProgress
+                }
+                pendingChanged = true
+            }
+            multiVoiceStore.migrateCast(from: oldURL, to: newURL)
+            try? await chapterRepository.remove(bookURL: oldURL)
+        }
+        if pendingChanged { persistPendingProgress() }
+    }
+
+    private func relocatedLocalURL(for book: Book, entries: [LocalFileEntry]) -> URL? {
+        if entries.contains(where: { $0.url.absoluteString == book.bookUrl }) { return nil }
+        if let parsed = URL(string: book.bookUrl), parsed.isFileURL {
+            if let sameFile = entries.first(where: { LocalFileService.fileURLsMatch($0.url, parsed) }) {
+                return sameFile.url
+            }
+            if FileManager.default.fileExists(atPath: parsed.path) {
+                return nil
+            }
+        } else if book.bookUrl.hasPrefix("/") {
+            let parsed = URL(fileURLWithPath: book.bookUrl)
+            if let sameFile = entries.first(where: { LocalFileService.fileURLsMatch($0.url, parsed) }) {
+                return sameFile.url
+            }
+            if FileManager.default.fileExists(atPath: parsed.path) {
+                return nil
+            }
+        }
+        return LocalFileService.locateManagedFile(for: book, in: entries)
+    }
+
+    private func mergeDuplicateLocalBook(_ existing: Book, with incoming: Book) -> Book {
+        let incomingIsNewer: Bool
+        if incoming.durChapterTime != existing.durChapterTime {
+            incomingIsNewer = incoming.durChapterTime > existing.durChapterTime
+        } else if incoming.durChapterIndex != existing.durChapterIndex {
+            incomingIsNewer = incoming.durChapterIndex > existing.durChapterIndex
+        } else {
+            incomingIsNewer = incoming.durChapterPos > existing.durChapterPos
+        }
+        var merged = incomingIsNewer ? incoming : existing
+        let other = incomingIsNewer ? existing : incoming
+        merged.group = existing.group | incoming.group
+        if merged.tocUrl.isEmpty { merged.tocUrl = other.tocUrl }
+        if merged.charset == nil { merged.charset = other.charset }
+        if merged.intro == nil { merged.intro = other.intro }
+        if merged.wordCount == nil { merged.wordCount = other.wordCount }
+        if merged.readConfig == nil { merged.readConfig = other.readConfig }
+        if merged.totalChapterNum == 0 { merged.totalChapterNum = other.totalChapterNum }
+        if merged.originName.isEmpty { merged.originName = other.originName }
+        return merged
+    }
+
+    private func matchesLocalBookURL(_ bookURL: String, _ fileURL: URL) -> Bool {
+        if bookURL == fileURL.absoluteString { return true }
+        if let parsed = URL(string: bookURL), parsed.isFileURL {
+            return LocalFileService.fileURLsMatch(parsed, fileURL)
+        }
+        if bookURL.hasPrefix("/") {
+            return LocalFileService.fileURLsMatch(URL(fileURLWithPath: bookURL), fileURL)
+        }
+        return false
     }
 
     func contains(_ book: Book) -> Bool {
@@ -359,51 +478,67 @@ final class BookLibraryModel: ObservableObject {
     }
 
     func addLocalFile(at url: URL) async throws {
-        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
-        let report = try await Task.detached { [localService] in try localService.openTextFile(at: url) }.value
-        guard !books.contains(where: { $0.bookUrl == url.absoluteString }) else { return }
+        let canonical = LocalFileService.canonicalFileURL(url)
+        guard !books.contains(where: { $0.origin == "local" && matchesLocalBookURL($0.bookUrl, canonical) }) else { return }
+        let report = try await Task.detached { [localService] in try localService.openTextFile(at: canonical) }.value
+        guard !books.contains(where: { $0.origin == "local" && matchesLocalBookURL($0.bookUrl, canonical) }) else { return }
         guard await persist(books + [report.book]) else {
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
         }
     }
 
     func renameLocalFile(at url: URL, to name: String) async throws {
-        let target = try await localFiles.rename(url, to: name)
-        guard target != url else { return }
+        let canonical = LocalFileService.canonicalFileURL(url)
+        let target = try await localFiles.rename(canonical, to: name)
+        guard target != canonical else { return }
         var updated = books
-        for index in updated.indices where updated[index].origin == "local" && updated[index].bookUrl == url.absoluteString {
+        var migratedOldURLs: [String] = []
+        for index in updated.indices where updated[index].origin == "local" && matchesLocalBookURL(updated[index].bookUrl, canonical) {
+            migratedOldURLs.append(updated[index].bookUrl)
             updated[index].bookUrl = target.absoluteString
             updated[index].originName = target.lastPathComponent
         }
         guard await persist(updated) else {
-            _ = try await localFiles.rename(target, to: url.lastPathComponent)
+            _ = try await localFiles.rename(target, to: canonical.lastPathComponent)
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
         }
-        if let progress = pendingProgress.removeValue(forKey: url.absoluteString) {
-            pendingProgress[target.absoluteString] = progress
-            persistPendingProgress()
+        let multiVoiceStore = MultiVoiceStore()
+        var pendingChanged = false
+        for oldURL in Set(migratedOldURLs + [url.absoluteString, canonical.absoluteString]) where oldURL != target.absoluteString {
+            if let progress = pendingProgress.removeValue(forKey: oldURL) {
+                pendingProgress[target.absoluteString] = progress
+                pendingChanged = true
+            }
+            multiVoiceStore.migrateCast(from: oldURL, to: target.absoluteString)
+            try? await chapterRepository.remove(bookURL: oldURL)
         }
-        try? await chapterRepository.remove(bookURL: url.absoluteString)
+        if pendingChanged { persistPendingProgress() }
     }
 
     func deleteLocalFile(at url: URL) async throws {
+        let canonical = LocalFileService.canonicalFileURL(url)
+        let matchingBookURLs = books
+            .filter { $0.origin == "local" && matchesLocalBookURL($0.bookUrl, canonical) }
+            .map(\.bookUrl)
         let staged: StagedLocalFile?
-        if url.isFileURL,
-           books.contains(where: { $0.origin == "local" && $0.bookUrl == url.absoluteString }),
-           !FileManager.default.fileExists(atPath: url.path) {
+        if canonical.isFileURL,
+           !matchingBookURLs.isEmpty,
+           !FileManager.default.fileExists(atPath: canonical.path) {
             // Stale shelf paths can belong to a previous app container. Only
             // remove their metadata; existing files still require containment.
             staged = nil
         } else {
-            staged = try await localFiles.stageRemoval(url)
+            staged = try await localFiles.stageRemoval(canonical)
         }
-        guard await persist(books.filter { $0.bookUrl != url.absoluteString }) else {
+        guard await persist(books.filter { !($0.origin == "local" && matchesLocalBookURL($0.bookUrl, canonical)) && $0.bookUrl != url.absoluteString }) else {
             if let staged { try await localFiles.restore(staged) }
             throw LocalFileError.saveFailed(errorMessage ?? "无法写入数据库")
         }
-        pendingProgress[url.absoluteString] = nil
+        for key in Set(matchingBookURLs + [url.absoluteString, canonical.absoluteString]) {
+            pendingProgress[key] = nil
+            try? await chapterRepository.remove(bookURL: key)
+        }
         persistPendingProgress()
-        try? await chapterRepository.remove(bookURL: url.absoluteString)
         if let staged { try await localFiles.finishRemoval(staged) }
     }
 

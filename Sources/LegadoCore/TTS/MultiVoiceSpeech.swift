@@ -1369,6 +1369,26 @@ public struct MultiVoiceStore: @unchecked Sendable {
         if let data = try? JSONEncoder().encode(cast) { defaults.set(data, forKey: Self.castKey(bookKey)) }
     }
 
+    public func migrateCast(from oldBookKey: String, to newBookKey: String) {
+        guard oldBookKey != newBookKey else { return }
+        let oldKey = Self.castKey(oldBookKey)
+        let newKey = Self.castKey(newBookKey)
+        guard let oldData = defaults.data(forKey: oldKey) else { return }
+        if let newData = defaults.data(forKey: newKey),
+           let oldCast = try? JSONDecoder().decode(MultiVoiceBookCast.self, from: oldData),
+           var newCast = try? JSONDecoder().decode(MultiVoiceBookCast.self, from: newData) {
+            for (name, role) in oldCast.roles where newCast.roles[name] == nil || (role.isUserAssigned && newCast.roles[name]?.isUserAssigned != true) {
+                newCast.roles[name] = role
+            }
+            if let merged = try? JSONEncoder().encode(newCast) {
+                defaults.set(merged, forKey: newKey)
+            }
+        } else {
+            defaults.set(oldData, forKey: newKey)
+        }
+        defaults.removeObject(forKey: oldKey)
+    }
+
     private static func castKey(_ bookKey: String) -> String { "multiVoiceCast." + bookKey }
 }
 

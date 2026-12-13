@@ -132,6 +132,156 @@ struct LocalFileManagementTests {
         #expect(model.books == [book])
         #expect(try Data(contentsOf: external) == bytes)
     }
+
+    @Test func listedFileMatchesImportedBookAndSupportsRenameAndDelete() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("soushu2025_com@合欢宗 1_1735.txt")
+        try "第一章 开始\n正文内容".write(to: source, atomically: true, encoding: .utf8)
+        let managed = root.appendingPathComponent("managed", isDirectory: true)
+        let model = BookLibraryModel(
+            repository: InMemoryBookRepository(),
+            localDirectory: managed,
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        await model.load()
+        await model.importLocalFiles([source])
+
+        let listed = try await model.localFiles.list()
+        let entry = try #require(listed.first)
+        let book = try #require(model.books.first)
+        #expect(entry.url.absoluteString == book.bookUrl)
+        #expect(model.localBook(for: entry.url)?.bookUrl == book.bookUrl)
+        #expect(model.missingLocalBooks(availableFiles: listed).isEmpty)
+
+        try await model.renameLocalFile(at: entry.url, to: "合欢宗重命名")
+        let renamedEntry = try #require(try await model.localFiles.list().first)
+        #expect(model.localBook(for: renamedEntry.url)?.originName == "合欢宗重命名.txt")
+        #expect(model.missingLocalBooks(availableFiles: [renamedEntry]).isEmpty)
+
+        try await model.deleteLocalFile(at: renamedEntry.url)
+        #expect(model.books.isEmpty)
+        #expect(try await model.localFiles.list().isEmpty)
+    }
+
+    @Test func loadRelocatesLocalBookAfterSandboxContainerUUIDChanges() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let currentDir = root.appendingPathComponent("NEW-UUID/Library/Application Support/Legado/LocalBooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: currentDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let filename = "soushu2025_com@刚上大学，系统说这里是合欢宗 1_1735.txt"
+        let currentFile = currentDir.appendingPathComponent(filename)
+        try "第一章 开始\n正文内容".write(to: currentFile, atomically: true, encoding: .utf8)
+
+        let oldFile = root.appendingPathComponent("OLD-UUID/Library/Application Support/Legado/LocalBooks", isDirectory: true)
+            .appendingPathComponent(filename)
+        var oldBook = Book(bookUrl: oldFile.absoluteString, name: "合欢宗", origin: "local")
+        oldBook.originName = filename
+        oldBook.durChapterIndex = 128
+        oldBook.durChapterTitle = "第一百二十九章"
+        oldBook.durChapterPos = 456
+        oldBook.durChapterTime = 1_700_000_000
+        oldBook.group = 4
+
+        let castStore = MultiVoiceStore()
+        var cast = MultiVoiceBookCast()
+        cast.roles["主角"] = .init(gender: .male, voice: "voice-1", isUserAssigned: true)
+        castStore.saveCast(cast, bookKey: oldBook.bookUrl)
+        defer {
+            UserDefaults.standard.removeObject(forKey: "multiVoiceCast." + oldBook.bookUrl)
+            UserDefaults.standard.removeObject(forKey: "multiVoiceCast." + LocalFileService.canonicalFileURL(currentFile).absoluteString)
+        }
+
+        let repository = InMemoryBookRepository(books: [oldBook])
+        let model = BookLibraryModel(
+            repository: repository,
+            localDirectory: currentDir,
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        await model.load()
+
+        let expectedURL = LocalFileService.canonicalFileURL(currentFile).absoluteString
+        let migrated = try #require(model.books.first)
+        #expect(model.books.count == 1)
+        #expect(migrated.bookUrl == expectedURL)
+        #expect(migrated.name == "合欢宗")
+        #expect(migrated.durChapterIndex == 128)
+        #expect(migrated.durChapterPos == 456)
+        #expect(migrated.group == 4)
+
+        let listed = try await model.localFiles.list()
+        #expect(model.localBook(for: try #require(listed.first).url)?.bookUrl == expectedURL)
+        #expect(model.missingLocalBooks(availableFiles: listed).isEmpty)
+
+        let persisted = await repository.load()
+        #expect(persisted.first?.bookUrl == expectedURL)
+        #expect(castStore.loadCast(bookKey: expectedURL).roles["主角"]?.voice == "voice-1")
+    }
+
+    @Test func loadMergesStaleAndReaddedDuplicateLocalBookKeepingProgress() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let currentDir = root.appendingPathComponent("NEW-UUID/LocalBooks", isDirectory: true)
+        try FileManager.default.createDirectory(at: currentDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let filename = "重复测试.txt"
+        let currentFile = currentDir.appendingPathComponent(filename)
+        try "第一章 开始\n正文内容".write(to: currentFile, atomically: true, encoding: .utf8)
+
+        let oldFile = root.appendingPathComponent("OLD-UUID/LocalBooks").appendingPathComponent(filename)
+        var oldBook = Book(bookUrl: oldFile.absoluteString, name: "旧书名", origin: "local")
+        oldBook.originName = filename
+        oldBook.durChapterIndex = 50
+        oldBook.durChapterPos = 200
+        oldBook.durChapterTime = 2_000
+        oldBook.group = 2
+
+        var freshBook = Book(bookUrl: LocalFileService.canonicalFileURL(currentFile).absoluteString, name: "重复测试", origin: "local")
+        freshBook.originName = filename
+        freshBook.durChapterIndex = 0
+        freshBook.durChapterTime = 0
+        freshBook.group = 4
+
+        let model = BookLibraryModel(
+            repository: InMemoryBookRepository(books: [oldBook, freshBook]),
+            localDirectory: currentDir,
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        await model.load()
+
+        #expect(model.books.count == 1)
+        let merged = try #require(model.books.first)
+        #expect(merged.bookUrl == LocalFileService.canonicalFileURL(currentFile).absoluteString)
+        #expect(merged.durChapterIndex == 50)
+        #expect(merged.durChapterPos == 200)
+        #expect(merged.group == 6)
+    }
+
+    @Test func privatePrefixBookURLCanonicalizesWithoutBecomingMissing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let file = root.appendingPathComponent("前缀测试.txt")
+        try "第一章 开始\n正文内容".write(to: file, atomically: true, encoding: .utf8)
+        let privateURL = URL(fileURLWithPath: file.path.hasPrefix("/private/") ? file.path : "/private" + file.path)
+        var book = Book(bookUrl: privateURL.absoluteString, name: "前缀测试", origin: "local")
+        book.originName = "前缀测试.txt"
+
+        let model = BookLibraryModel(
+            repository: InMemoryBookRepository(books: [book]),
+            localDirectory: root,
+            chapterRepository: InMemoryBookChapterRepository()
+        )
+        await model.load()
+
+        let listed = try await model.localFiles.list()
+        let entry = try #require(listed.first)
+        #expect(model.books.first?.bookUrl == entry.url.absoluteString)
+        #expect(model.missingLocalBooks(availableFiles: listed).isEmpty)
+    }
 }
 
 private actor FileOperationFailingRepository: BookRepository {

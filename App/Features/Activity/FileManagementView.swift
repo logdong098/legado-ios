@@ -13,6 +13,7 @@ private final class FileManagementModel: ObservableObject {
     private let exporter = BookFileExporter()
 
     func reload(_ library: BookLibraryModel) async {
+        await library.reconcileLocalBooks()
         do { files = try await library.localFiles.list() }
         catch { errorMessage = error.localizedDescription }
     }
@@ -75,11 +76,10 @@ struct FileManagementView: View {
     @State private var newName = ""
     @State private var pendingDeletion: [URL] = []
 
-    private var localBooks: [Book] { library.books.filter { $0.origin == "local" } }
     private var networkBooks: [Book] {
         library.books.filter { $0.origin != "local" && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
     }
-    private func book(for url: URL) -> Book? { localBooks.first { $0.bookUrl == url.absoluteString } }
+    private func book(for url: URL) -> Book? { library.localBook(for: url) }
     private func filename(for url: URL) -> String {
         guard let book = book(for: url), !book.originName.isEmpty else { return url.lastPathComponent }
         return book.originName
@@ -92,8 +92,8 @@ struct FileManagementView: View {
             }
     }
     private var missingBooks: [Book] {
-        let available = Set(model.files.map(\.url.absoluteString))
-        return localBooks.filter { !available.contains($0.bookUrl) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)) }
+        library.missingLocalBooks(availableFiles: model.files)
+            .filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
     }
 
     private var fileList: some View {
@@ -270,7 +270,11 @@ struct FileManagementView: View {
                         Label(book.name, systemImage: "doc.badge.ellipsis")
                         Spacer()
                         Button("移出书架", role: .destructive) {
-                            if let url = URL(string: book.bookUrl) { pendingDeletion = [url] }
+                            if let url = URL(string: book.bookUrl), url.isFileURL {
+                                pendingDeletion = [url]
+                            } else {
+                                Task { await model.run(library) { await library.remove(bookURL: book.bookUrl) } }
+                            }
                         }.buttonStyle(.borderless)
                     }
                 }
