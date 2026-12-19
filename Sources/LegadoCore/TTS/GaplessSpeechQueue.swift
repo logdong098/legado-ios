@@ -174,9 +174,20 @@ public final class AudioEngineClipOutput: SpeechClipOutput {
     }
 
     public func schedule(_ buffer: AVAudioPCMBuffer, completion: @escaping @Sendable @MainActor () -> Void) {
-        node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
-            Task { @MainActor in completion() }
-        }
+        node.scheduleBuffer(
+            buffer,
+            completionCallbackType: .dataPlayedBack,
+            completionHandler: Self.playbackCompletionHandler(completion)
+        )
+    }
+
+    /// AVAudioPlayerNode 在自己的 CompletionHandlerQueue 上回调。在 @MainActor 方法里直接写闭包，
+    /// 真机优化包会把闭包推断成 MainActor 隔离，回调时运行时隔离检查直接 trap（EXC_BREAKPOINT）。
+    /// 在 nonisolated 静态方法里构造回调，保证它不带 MainActor 隔离，再切回主线程。
+    nonisolated private static func playbackCompletionHandler(
+        _ completion: @escaping @Sendable @MainActor () -> Void
+    ) -> @Sendable (AVAudioPlayerNodeCompletionCallbackType) -> Void {
+        { _ in Task { @MainActor in completion() } }
     }
 
     public func play() throws {

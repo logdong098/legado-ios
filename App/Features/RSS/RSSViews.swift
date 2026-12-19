@@ -519,10 +519,23 @@ struct RSSPhotoView: View {
 
     private func save() {
         guard let image else { return }
+        let report: @Sendable @MainActor (String) -> Void = { [$message] text in $message.wrappedValue = text }
+        Self.saveToPhotos(image, report: report)
+    }
+
+    /// Photos 在后台队列回调；在 nonisolated 方法里构造闭包，避免被推断成 MainActor 后触发运行时隔离断言闪退。
+    nonisolated private static func saveToPhotos(_ image: UIImage, report: @escaping @Sendable @MainActor (String) -> Void) {
+        nonisolated(unsafe) let image = image
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else { DispatchQueue.main.async { message = "没有照片写入权限" }; return }
-            PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.creationRequestForAsset(from: image) } completionHandler: { success, error in
-                DispatchQueue.main.async { message = success ? "保存成功" : "保存失败：\(error?.localizedDescription ?? "未知错误")" }
+            guard status == .authorized || status == .limited else {
+                Task { @MainActor in report("没有照片写入权限") }
+                return
+            }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            } completionHandler: { success, error in
+                let text = success ? "保存成功" : "保存失败：\(error?.localizedDescription ?? "未知错误")"
+                Task { @MainActor in report(text) }
             }
         }
     }
