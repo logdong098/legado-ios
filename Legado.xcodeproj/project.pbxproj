@@ -102,6 +102,7 @@
 		C1000000000000000000002E /* HttpTTSService.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2000000000000000000002E /* HttpTTSService.swift */; };
 		4D5600000000000000000001 /* MultiVoiceSpeech.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D5600000000000000000002 /* MultiVoiceSpeech.swift */; };
 		4D5600000000000000000007 /* LLMSpeakerAttribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D5600000000000000000008 /* LLMSpeakerAttribution.swift */; };
+		4D5600000000000000000009 /* MultiVoiceConfigTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D560000000000000000000A /* MultiVoiceConfigTransfer.swift */; };
 		4D5600000000000000000005 /* GaplessSpeechQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D5600000000000000000006 /* GaplessSpeechQueue.swift */; };
 		B10000000000000000000027 /* BookshelfReadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000027 /* BookshelfReadViewModel.swift */; };
 		B10000000000000000000028 /* BookDetailViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000028 /* BookDetailViewModel.swift */; };
@@ -231,6 +232,7 @@
 		C2000000000000000000002E /* HttpTTSService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HttpTTSService.swift; sourceTree = "<group>"; };
 		4D5600000000000000000006 /* GaplessSpeechQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GaplessSpeechQueue.swift; sourceTree = "<group>"; };
 		4D5600000000000000000008 /* LLMSpeakerAttribution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LLMSpeakerAttribution.swift; sourceTree = "<group>"; };
+		4D560000000000000000000A /* MultiVoiceConfigTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiVoiceConfigTransfer.swift; sourceTree = "<group>"; };
 		4D5600000000000000000002 /* MultiVoiceSpeech.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiVoiceSpeech.swift; sourceTree = "<group>"; };
 		D20000000000000000000001 /* Legado.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Legado.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000000000000000000027 /* BookshelfReadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookshelfReadViewModel.swift; sourceTree = "<group>"; };
@@ -558,6 +560,7 @@
 				C2000000000000000000002E /* HttpTTSService.swift */,
 				4D5600000000000000000002 /* MultiVoiceSpeech.swift */,
 				4D5600000000000000000008 /* LLMSpeakerAttribution.swift */,
+				4D560000000000000000000A /* MultiVoiceConfigTransfer.swift */,
 				4D5600000000000000000006 /* GaplessSpeechQueue.swift */,
 			);
 			path = TTS;
@@ -823,6 +826,7 @@
 				C1000000000000000000002E /* HttpTTSService.swift in Sources */,
 				4D5600000000000000000001 /* MultiVoiceSpeech.swift in Sources */,
 				4D5600000000000000000007 /* LLMSpeakerAttribution.swift in Sources */,
+				4D5600000000000000000009 /* MultiVoiceConfigTransfer.swift in Sources */,
 				4D5600000000000000000005 /* GaplessSpeechQueue.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

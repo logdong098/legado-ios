@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 试听某个音色。
 @MainActor
@@ -390,6 +391,12 @@ struct MultiVoiceSettingsView: View {
     @State private var llmTestResult: String?
     @State private var voicePickerTarget: VoicePickerTarget?
     @StateObject private var previewBox = MultiVoicePreviewBox()
+    @State private var confirmsExport = false
+    @State private var exportDocument: MultiVoiceConfigDocument?
+    @State private var showsExporter = false
+    @State private var showsImporter = false
+    @State private var pendingImport: MultiVoiceConfigBundle?
+    @State private var transferMessage: String?
 
     init(
         bookKey: String,
@@ -538,6 +545,8 @@ struct MultiVoiceSettingsView: View {
                 Text("新角色按性别从这里挑音色，尽量不重复。默认音色包含 Fish Audio 公开通用音色与热门明星音色。")
             }
 
+            transferSection
+
             MultiVoicePreviewErrorSection(preview: previewBox.player)
         }
         .navigationTitle("多人朗读")
@@ -577,6 +586,144 @@ struct MultiVoiceSettingsView: View {
                 saveCast()
             }
         }
+        .confirmationDialog("导出多人朗读配置", isPresented: $confirmsExport, titleVisibility: .visible) {
+            Button("导出（不含 API Key）") { prepareExport(includesAPIKey: false) }
+            Button("导出（含 API Key）") { prepareExport(includesAPIKey: true) }
+        } message: {
+            Text("API Key 属于私密信息，分享给别人时请选择不含 API Key。")
+        }
+        .fileExporter(
+            isPresented: $showsExporter,
+            document: exportDocument,
+            contentType: .json,
+            defaultFilename: exportFilename
+        ) { result in
+            switch result {
+            case .success: transferMessage = "已导出多人朗读配置。"
+            case .failure(let error): transferMessage = "导出失败：\(error.localizedDescription)"
+            }
+        }
+        .readingDataFileImporter(isPresented: $showsImporter, contentTypes: [.json, .plainText]) { values in
+            guard let data = values.first else { return }
+            do {
+                pendingImport = try MultiVoiceConfigBundle.decode(data)
+            } catch {
+                transferMessage = "导入失败：\(error.localizedDescription)"
+            }
+        } onError: { error in
+            transferMessage = "读取文件失败：\(error.localizedDescription)"
+        }
+        .confirmationDialog(
+            "导入多人朗读配置",
+            isPresented: Binding(get: { pendingImport != nil }, set: { if !$0 { pendingImport = nil } }),
+            titleVisibility: .visible,
+            presenting: pendingImport
+        ) { bundle in
+            if bundle.settings != nil, bundle.cast != nil {
+                Button("全部导入") { applyImport(bundle, settings: true, cast: true) }
+            }
+            if bundle.settings != nil {
+                Button("只导入旁白、音色库和大模型设置") { applyImport(bundle, settings: true, cast: false) }
+            }
+            if bundle.cast != nil {
+                Button("只导入角色表到《\(bookName)》") { applyImport(bundle, settings: false, cast: true) }
+            }
+            Button("取消", role: .cancel) { pendingImport = nil }
+        } message: { bundle in
+            Text(importSummary(bundle))
+        }
+        .alert("多人朗读配置", isPresented: Binding(
+            get: { transferMessage != nil },
+            set: { if !$0 { transferMessage = nil } }
+        )) {
+            Button("好") { transferMessage = nil }
+        } message: {
+            Text(transferMessage ?? "")
+        }
+    }
+
+    private var transferSection: some View {
+        Section {
+            Button("导出配置", systemImage: "square.and.arrow.up") {
+                previewBox.player.stop()
+                if settings.llm.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    prepareExport(includesAPIKey: false)
+                } else {
+                    confirmsExport = true
+                }
+            }
+            Button("导入配置", systemImage: "square.and.arrow.down") {
+                previewBox.player.stop()
+                showsImporter = true
+            }
+        } header: {
+            Text("导入 / 导出")
+        } footer: {
+            Text("导出文件包含旁白与未识别对白音色、音色库、大模型设置，以及《\(bookName)》的角色表。导入时音色库按音色 ID 合并，同名角色以导入的为准，本机已有的其余音色和角色会保留。")
+        }
+    }
+
+    private var exportFilename: String {
+        let safeName = bookName.components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|")).joined()
+        return safeName.isEmpty ? "多人朗读配置" : "多人朗读配置-\(safeName)"
+    }
+
+    private func prepareExport(includesAPIKey: Bool) {
+        let bundle = MultiVoiceConfigBundle.make(
+            settings: settings,
+            cast: cast,
+            bookName: bookName,
+            includesAPIKey: includesAPIKey
+        )
+        do {
+            exportDocument = MultiVoiceConfigDocument(data: try bundle.encoded())
+            showsExporter = true
+        } catch {
+            transferMessage = "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importSummary(_ bundle: MultiVoiceConfigBundle) -> String {
+        var lines: [String] = []
+        if let imported = bundle.settings {
+            let male = imported.presets.filter { $0.gender == .male }.count
+            let female = imported.presets.filter { $0.gender == .female }.count
+            lines.append("旁白：\(imported.presetName(for: imported.narratorVoice))")
+            lines.append("音色库：\(imported.presets.count) 个（男 \(male) · 女 \(female)）")
+            if imported.llm.isEnabled {
+                let keyNote = imported.llm.apiKey.isEmpty ? "不含 API Key，保留本机的" : "含 API Key"
+                lines.append("大模型：\(imported.llm.model)（\(keyNote)）")
+            }
+        }
+        if let importedCast = bundle.cast {
+            let source = importedCast.bookName.isEmpty ? "" : "（来自《\(importedCast.bookName)》）"
+            lines.append("角色表：\(importedCast.roles.count) 个角色\(source)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func applyImport(_ bundle: MultiVoiceConfigBundle, settings importsSettings: Bool, cast importsCast: Bool) {
+        pendingImport = nil
+        var notes: [String] = []
+        if importsSettings, let imported = bundle.settings {
+            let wasEnabled = settings.isEnabled
+            settings = MultiVoiceConfigMerger.merge(settings: imported, into: settings)
+            rebuildPresetCaches()
+            saveSettings()
+            if wasEnabled != settings.isEnabled { onEnabledChanged?(settings.isEnabled) }
+            notes.append("已导入旁白、音色库（共 \(settings.presets.count) 个）和大模型设置")
+        }
+        if importsCast, let importedCast = bundle.cast {
+            cast = MultiVoiceConfigMerger.merge(cast: importedCast.roles, into: cast)
+            rebuildRoleOrder()
+            saveCast()
+            notes.append("已导入 \(importedCast.roles.count) 个角色到《\(bookName)》")
+            let missing = MultiVoiceConfigMerger.missingVoices(cast: importedCast.roles, settings: settings)
+            if !missing.isEmpty {
+                notes.append("有 \(missing.count) 个角色音色不在本机音色库里，可以同时导入音色库或手动添加")
+            }
+        }
+        transferMessage = notes.isEmpty ? "没有导入任何内容。" : notes.joined(separator: "。\n") + "。"
     }
 
     private var llmSection: some View {
@@ -790,5 +937,20 @@ struct MultiVoiceSettingsView: View {
     private func saveCast() {
         store.saveCast(cast, bookKey: bookKey)
         changed = true
+    }
+}
+
+private struct MultiVoiceConfigDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    let data: Data
+
+    init(data: Data) { self.data = data }
+
+    init(configuration: ReadConfiguration) throws {
+        data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
     }
 }
